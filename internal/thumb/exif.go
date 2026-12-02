@@ -35,27 +35,31 @@ func ProbeEXIF(filePath string) (meta EXIFMeta) {
 		return meta
 	}
 	defer func() { _ = f.Close() }()
+
+	buf := make([]byte, maxEXIFHeaderReadBytes)
+	n, _ := io.ReadFull(f, buf)
+	return probeEXIFFromHeader(buf[:n], f)
+}
+
+func probeEXIFFromHeader(hdr []byte, ra io.ReaderAt) (meta EXIFMeta) {
+	meta.Orientation = 1
 	defer func() {
 		if r := recover(); r != nil {
 			meta = EXIFMeta{Orientation: 1}
 		}
 	}()
-
-	buf := make([]byte, maxEXIFHeaderReadBytes)
-	n, _ := io.ReadFull(f, buf)
-	if n < 12 {
+	if len(hdr) < 12 {
 		return meta
 	}
-	hdr := buf[:n]
 
 	// Fujifilm RAF: follow the embedded JPEG header offset when present.
-	if n >= 92 && string(hdr[:16]) == "FUJIFILMCCD-RAW " {
+	if len(hdr) >= 92 && string(hdr[:16]) == "FUJIFILMCCD-RAW " && ra != nil {
 		off := int64(binary.BigEndian.Uint32(hdr[84:88]))
 		length := int64(binary.BigEndian.Uint32(hdr[88:92]))
 		if off > 0 && length > 16 && length <= 32*1024*1024 {
 			readLen := min(length, int64(maxEXIFHeaderReadBytes))
 			jbuf := make([]byte, readLen)
-			jn, _ := f.ReadAt(jbuf, off)
+			jn, _ := ra.ReadAt(jbuf, off)
 			if jn >= 12 {
 				return ParseEXIFBytes(jbuf[:jn])
 			}

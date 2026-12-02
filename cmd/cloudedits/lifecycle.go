@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -8,6 +9,8 @@ import (
 	"os/user"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -298,18 +301,258 @@ func checkResult(err error, okDetail string, at time.Time) *runstate.Check {
 	return &runstate.Check{OK: true, Detail: okDetail, CheckedAt: at}
 }
 
-// reportingIndexer calls after each time a full scan succeeds.
-type reportingIndexer struct {
-	*index.Index
-	after func()
+func bindStatusScanObserver(idx *index.Index, status *statusReporter) {
+	idx.SetScanObserver(index.ScanObserver{
+		OnStart: func() {
+			status.update(func(st *runstate.Status) {
+				st.Scanning = true
+			})
+		},
+		OnProgress: func(indexed int) {
+			status.update(func(st *runstate.Status) {
+				if indexed >= 0 {
+					st.IndexedAssets = indexed
+				}
+			})
+		},
+		OnFinish: func(indexed int, scanErr error) {
+			status.update(func(st *runstate.Status) {
+				st.Scanning = false
+				if indexed >= 0 {
+					st.IndexedAssets = indexed
+				}
+				if scanErr != nil {
+					if !errors.Is(scanErr, context.Canceled) {
+						st.LastScanError = scanErr.Error()
+					}
+				} else {
+					st.LastScanError = ""
+				}
+			})
+		},
+	})
 }
 
-func (r reportingIndexer) ScanAll(ctx context.Context) error {
-	err := r.Index.ScanAll(ctx)
-	if err == nil {
-		r.after()
+var configReloadInterval = 2 * time.Second
+
+type folderReloader interface {
+	Folders() []config.FolderConfig
+	SetFolders(ctx context.Context, folders []config.FolderConfig) error
+	Count(ctx context.Context, f index.Filter) (int, error)
+}
+
+func folderPaths(folders []config.FolderConfig) []string {
+	out := make([]string, 0, len(folders))
+	for _, f := range folders {
+		out = append(out, f.Path)
 	}
-	return err
+	return out
+}
+
+func containsFolderPath(paths []string, target string) bool {
+	for _, p := range paths {
+		if config.SameFolderPath(p, target) {
+			return true
+		}
+	}
+	return false
+}
+
+// diffLoadedFolders returns configured folder paths missing from loaded and
+// loaded paths absent from configured.
+func diffLoadedFolders(loaded []string, configured []config.FolderConfig) (missing, extra []string) {
+	cfgPaths := folderPaths(configured)
+	for _, p := range cfgPaths {
+		if !containsFolderPath(loaded, p) {
+			missing = append(missing, p)
+		}
+	}
+	for _, p := range loaded {
+		if !containsFolderPath(cfgPaths, p) {
+			extra = append(extra, p)
+		}
+	}
+	return missing, extra
+}
+
+func mergeCLIExtraFolders(base, cliExtra []config.FolderConfig) []config.FolderConfig {
+	merged := make([]config.FolderConfig, 0, len(base)+len(cliExtra))
+	merged = append(merged, base...)
+	for _, cf := range cliExtra {
+		if containsFolderPath(folderPaths(merged), cf.Path) {
+			continue
+		}
+		id := cf.ID
+		for n := len(merged); ; n++ {
+			collision := false
+			for _, existing := range merged {
+				if existing.ID == id {
+					collision = true
+					break
+				}
+			}
+			if !collision {
+				break
+			}
+			id = config.MakeFolderID(cf.Label, n)
+		}
+		cf.ID = id
+		merged = append(merged, cf)
+	}
+	return merged
+}
+
+func foldersEqual(a, b []config.FolderConfig) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	ac := slices.Clone(a)
+	bc := slices.Clone(b)
+	sort.Slice(ac, func(i, j int) bool { return ac[i].ID < ac[j].ID })
+	sort.Slice(bc, func(i, j int) bool { return bc[i].ID < bc[j].ID })
+	for i := range ac {
+		if ac[i].ID != bc[i].ID || ac[i].Label != bc[i].Label || !config.SameFolderPath(ac[i].Path, bc[i].Path) {
+			return false
+		}
+	}
+	return true
+}
+
+type configSnapshot struct {
+	known   bool
+	exists  bool
+	modTime time.Time
+	size    int64
+	raw     []byte
+}
+
+func readConfigSnapshot(path string) (configSnapshot, error) {
+	var (
+		info os.FileInfo
+		err  error
+	)
+	for attempt := 0; attempt < 5; attempt++ {
+		info, err = os.Stat(path)
+		if err == nil || errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return configSnapshot{known: true, exists: false}, nil
+	}
+	if err != nil {
+		return configSnapshot{}, err
+	}
+	var raw []byte
+	for attempt := 0; attempt < 5; attempt++ {
+		raw, err = os.ReadFile(path)
+		if err == nil || errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return configSnapshot{known: true, exists: false}, nil
+	}
+	if err != nil {
+		return configSnapshot{}, err
+	}
+	return configSnapshot{
+		known:   true,
+		exists:  true,
+		modTime: info.ModTime(),
+		size:    info.Size(),
+		raw:     raw,
+	}, nil
+}
+
+func (s configSnapshot) sameAs(other configSnapshot) bool {
+	if !s.known || !other.known || s.exists != other.exists {
+		return false
+	}
+	if !s.exists {
+		return true
+	}
+	return s.modTime.Equal(other.modTime) && s.size == other.size && bytes.Equal(s.raw, other.raw)
+}
+
+func reloadConfigFoldersOnce(
+	ctx context.Context,
+	dataDir string,
+	cliExtra []config.FolderConfig,
+	idx folderReloader,
+	status *statusReporter,
+	prev *configSnapshot,
+	logf func(string, ...any),
+) {
+	snap, err := readConfigSnapshot(config.ConfigPath(dataDir))
+	if err != nil {
+		return
+	}
+	if snap.sameAs(*prev) {
+		return
+	}
+	newCfg, err := config.Load(dataDir)
+	if err != nil {
+		if logf != nil {
+			logf("config reload warning: %v", err)
+		}
+		return
+	}
+	desired := mergeCLIExtraFolders(newCfg.Folders, cliExtra)
+	if foldersEqual(desired, idx.Folders()) {
+		*prev = snap
+		return
+	}
+	if err := idx.SetFolders(ctx, desired); err != nil {
+		if logf != nil && ctx.Err() == nil {
+			logf("config reload SetFolders warning: %v", err)
+		}
+		return
+	}
+	*prev = snap
+	loaded := folderPaths(idx.Folders())
+	cnt, cerr := idx.Count(ctx, index.Filter{})
+	if status != nil {
+		status.update(func(st *runstate.Status) {
+			st.LoadedFolders = loaded
+			if cerr == nil {
+				st.IndexedAssets = cnt
+			}
+		})
+	}
+	if logf != nil {
+		logf("reloaded configured folders (%d)", len(loaded))
+	}
+}
+
+// configReloadLoop polls config.json and applies live folder additions or
+// removals to the running index and status file.
+func configReloadLoop(
+	ctx context.Context,
+	dataDir string,
+	cliExtra []config.FolderConfig,
+	idx folderReloader,
+	status *statusReporter,
+	logf func(string, ...any),
+) {
+	var prev configSnapshot
+	reloadConfigFoldersOnce(ctx, dataDir, cliExtra, idx, status, &prev, logf)
+	interval := configReloadInterval
+	if interval <= 0 {
+		interval = 2 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			reloadConfigFoldersOnce(ctx, dataDir, cliExtra, idx, status, &prev, logf)
+		}
+	}
 }
 
 func openLogFile(path string) (*os.File, error) {

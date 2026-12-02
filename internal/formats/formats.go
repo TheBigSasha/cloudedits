@@ -48,19 +48,18 @@ var rawMIME = map[string]string{
 }
 
 // ShouldSkipName returns true for directories or files that must never be
-// scanned as photo assets (AppleDouble ._*, .hdrtoys, .DS_Store, dotfiles).
+// scanned as photo assets (AppleDouble ._*, .hdrtoys, .DS_Store, dotfiles,
+// Windows metadata/recycle folders).
 func ShouldSkipName(name string) bool {
 	if name == "" {
 		return true
 	}
 	base := filepath.Base(name)
-	if base == ".hdrtoys" || base == ".DS_Store" || base == "Thumbs.db" {
+	if strings.HasPrefix(base, "._") || strings.HasPrefix(base, ".") {
 		return true
 	}
-	if strings.HasPrefix(base, "._") {
-		return true
-	}
-	if strings.HasPrefix(base, ".") {
+	switch strings.ToLower(base) {
+	case "thumbs.db", "$recycle.bin", "system volume information", "recovery", "config.msi":
 		return true
 	}
 	return false

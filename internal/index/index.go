@@ -13,9 +13,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -28,6 +29,7 @@ import (
 	"github.com/thebigsasha/cloudedits/internal/config"
 	"github.com/thebigsasha/cloudedits/internal/formats"
 	"github.com/thebigsasha/cloudedits/internal/hlc"
+	"github.com/thebigsasha/cloudedits/internal/runstate"
 	"github.com/thebigsasha/cloudedits/internal/sidecar"
 )
 
@@ -176,6 +178,13 @@ type ChangesFeed struct {
 	SnapshotRequired bool `json:"snapshotRequired,omitempty"`
 }
 
+// ScanObserver receives live scan progress without holding index write locks.
+type ScanObserver struct {
+	OnStart    func()
+	OnProgress func(indexed int)
+	OnFinish   func(indexed int, err error)
+}
+
 // Index owns the SQLite WAL database, configured folders, and sidecar store.
 type Index struct {
 	dbPath     string
@@ -192,9 +201,11 @@ type Index struct {
 	assetMuGuard sync.Mutex
 	assetMus     map[string]*sync.Mutex
 
-	mu           sync.RWMutex
-	folders      map[string]config.FolderConfig
-	journalEpoch string
+	mu             sync.RWMutex
+	folders        map[string]config.FolderConfig
+	journalEpoch   string
+	scanObs        ScanObserver
+	foldersChanged chan struct{}
 }
 
 // MakeAssetID constructs the opaque URL-safe asset ID for a (folderID, relPosix) pair.
@@ -202,30 +213,79 @@ func MakeAssetID(folderID, relPosix string) string {
 	return base64.RawURLEncoding.EncodeToString([]byte(folderID + "/" + relPosix))
 }
 
+func sqliteDSN(dbPath string, readOnly bool) (string, error) {
+	return sqliteDSNForOS(runtime.GOOS, dbPath, readOnly)
+}
+
+func sqliteDSNForOS(goos, dbPath string, readOnly bool) (string, error) {
+	if dbPath == "" || strings.HasPrefix(dbPath, ":") || strings.HasPrefix(dbPath, "file:") {
+		return dbPath, nil
+	}
+	abs := dbPath
+	if goos != "windows" {
+		var err error
+		abs, err = filepath.Abs(dbPath)
+		if err != nil {
+			return "", err
+		}
+	} else if !filepath.IsAbs(abs) && len(abs) >= 2 && abs[1] != ':' && !strings.HasPrefix(abs, `\\`) {
+		var err error
+		abs, err = filepath.Abs(dbPath)
+		if err != nil {
+			return "", err
+		}
+	}
+	var slash string
+	if goos == "windows" {
+		slash = strings.ReplaceAll(abs, `\`, "/")
+	} else {
+		slash = filepath.ToSlash(abs)
+	}
+
+	var u url.URL
+	u.Scheme = "file"
+	if strings.HasPrefix(slash, "//") {
+		trimmed := strings.TrimPrefix(slash, "//")
+		host, rest, _ := strings.Cut(trimmed, "/")
+		u.Host = host
+		u.Path = "/" + rest
+	} else {
+		if !strings.HasPrefix(slash, "/") {
+			slash = "/" + slash
+		}
+		u.Path = slash
+	}
+
+	q := url.Values{}
+	if readOnly {
+		q.Set("mode", "ro")
+		q.Add("_pragma", "busy_timeout(2000)")
+		q.Add("_pragma", "query_only(ON)")
+	} else {
+		q.Add("_pragma", "busy_timeout(5000)")
+		q.Add("_pragma", "foreign_keys(ON)")
+		q.Add("_pragma", "journal_mode(WAL)")
+		q.Add("_pragma", "synchronous(NORMAL)")
+	}
+	u.RawQuery = q.Encode()
+	return u.String(), nil
+}
+
 // Open initializes or opens the rebuildable SQLite WAL index at dbPath.
 func Open(dbPath, customSidecarDir string, folders []config.FolderConfig, sidecars *sidecar.Store) (*Index, error) {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
 		return nil, fmt.Errorf("create index dir: %w", err)
 	}
-	db, err := sql.Open("sqlite", dbPath)
+	dsn, err := sqliteDSN(dbPath, false)
+	if err != nil {
+		return nil, fmt.Errorf("build sqlite dsn: %w", err)
+	}
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
 	db.SetMaxOpenConns(4)
 	db.SetMaxIdleConns(4)
-
-	pragmas := []string{
-		"PRAGMA journal_mode=WAL;",
-		"PRAGMA synchronous=NORMAL;",
-		"PRAGMA busy_timeout=5000;",
-		"PRAGMA foreign_keys=ON;",
-	}
-	for _, p := range pragmas {
-		if _, err := db.Exec(p); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("apply pragma %q: %w", p, err)
-		}
-	}
 
 	if err := initSchema(db); err != nil {
 		_ = db.Close()
@@ -237,14 +297,15 @@ func Open(dbPath, customSidecarDir string, folders []config.FolderConfig, sideca
 	}
 
 	idx := &Index{
-		dbPath:     dbPath,
-		db:         db,
-		sidecars:   sidecars,
-		sidecarDir: customSidecarDir,
-		appliedGen: map[string]uint64{},
-		clock:      hlc.NewClock(observedDevice, nil),
-		assetMus:   map[string]*sync.Mutex{},
-		folders:    map[string]config.FolderConfig{},
+		dbPath:         dbPath,
+		db:             db,
+		sidecars:       sidecars,
+		sidecarDir:     customSidecarDir,
+		appliedGen:     map[string]uint64{},
+		clock:          hlc.NewClock(observedDevice, nil),
+		assetMus:       map[string]*sync.Mutex{},
+		folders:        map[string]config.FolderConfig{},
+		foldersChanged: make(chan struct{}, 1),
 	}
 	if err := idx.loadJournalMeta(context.Background()); err != nil {
 		_ = db.Close()
@@ -255,6 +316,84 @@ func Open(dbPath, customSidecarDir string, folders []config.FolderConfig, sideca
 		return nil, err
 	}
 	return idx, nil
+}
+
+// ReadCount returns the asset count in dbPath without taking write locks,
+// creating schemas, or mutating the folders table. Returns 0 when the index
+// file does not exist yet or is empty.
+func ReadCount(ctx context.Context, dbPath string) (int, error) {
+	info, err := os.Stat(dbPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if info.Size() == 0 {
+		return 0, nil
+	}
+
+	queryCount := func(dsn string) (int, error) {
+		db, oerr := sql.Open("sqlite", dsn)
+		if oerr != nil {
+			return 0, oerr
+		}
+		defer func() { _ = db.Close() }()
+		db.SetMaxOpenConns(1)
+		var total int
+		qerr := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM assets`).Scan(&total)
+		return total, qerr
+	}
+
+	roDSN, err := sqliteDSN(dbPath, true)
+	if err != nil {
+		return 0, err
+	}
+	total, qerr := queryCount(roDSN)
+	if qerr == nil {
+		return total, nil
+	}
+	msg := strings.ToLower(qerr.Error())
+	if strings.Contains(msg, "no such table") {
+		return 0, nil
+	}
+	// If the database left an unrecovered WAL after a crash and no live serve
+	// process owns the directory, fall back to a read-write open once.
+	if (strings.Contains(msg, "readonly") || strings.Contains(msg, "unable to open")) && !runstate.Held(filepath.Dir(dbPath)) {
+		rwDSN, rerr := sqliteDSN(dbPath, false)
+		if rerr == nil {
+			if total2, qerr2 := queryCount(rwDSN); qerr2 == nil {
+				return total2, nil
+			} else if strings.Contains(strings.ToLower(qerr2.Error()), "no such table") {
+				return 0, nil
+			}
+		}
+	}
+	return 0, qerr
+}
+
+// SetScanObserver registers callbacks for scan start, incremental batch
+// commits, and scan completion.
+func (idx *Index) SetScanObserver(obs ScanObserver) {
+	idx.mu.Lock()
+	idx.scanObs = obs
+	idx.mu.Unlock()
+}
+
+func (idx *Index) scanObserver() ScanObserver {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	return idx.scanObs
+}
+
+func (idx *Index) notifyFoldersChanged() {
+	if idx == nil || idx.foldersChanged == nil {
+		return
+	}
+	select {
+	case idx.foldersChanged <- struct{}{}:
+	default:
+	}
 }
 
 // Close closes the underlying SQLite connection.
@@ -298,25 +437,43 @@ func (idx *Index) Folders() []config.FolderConfig {
 	return out
 }
 
-// SetFolders updates the active folder registry in memory and SQLite.
+// SetFolders updates the active folder registry in memory and SQLite, pruning
+// indexed rows for folders that are no longer configured.
 func (idx *Index) SetFolders(ctx context.Context, folders []config.FolderConfig) error {
+	pruned, err := idx.setFoldersTx(ctx, folders)
+	if err != nil {
+		return err
+	}
+	idx.notifyFoldersChanged()
+	if pruned > 0 {
+		if obs := idx.scanObserver(); obs.OnProgress != nil {
+			if cnt, cerr := idx.Count(ctx, Filter{}); cerr == nil {
+				obs.OnProgress(cnt)
+			}
+		}
+	}
+	return nil
+}
+
+func (idx *Index) setFoldersTx(ctx context.Context, folders []config.FolderConfig) (int64, error) {
 	idx.writeMu.Lock()
 	defer idx.writeMu.Unlock()
 
 	tx, err := idx.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
 	if _, err := tx.ExecContext(ctx, `DELETE FROM folders`); err != nil {
-		return err
+		return 0, err
 	}
 	next := make(map[string]config.FolderConfig, len(folders))
+	keepArgs := make([]any, 0, len(folders))
 	for _, f := range folders {
 		abs, err := filepath.Abs(f.Path)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		f.Path = abs
 		sRoot := sidecar.SidecarRoot(f.Path, f.ID, idx.sidecarDir)
@@ -324,18 +481,54 @@ func (idx *Index) SetFolders(ctx context.Context, folders []config.FolderConfig)
 			`INSERT INTO folders(folder_id, root_path, label, sidecar_dir) VALUES(?, ?, ?, ?)`,
 			f.ID, f.Path, f.Label, sRoot,
 		); err != nil {
-			return err
+			return 0, err
 		}
 		next[f.ID] = f
+		keepArgs = append(keepArgs, f.ID)
 	}
+
+	var pruned int64
+	if len(keepArgs) == 0 {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM asset_keywords`); err != nil {
+			return 0, err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM asset_feed_state`); err != nil {
+			return 0, err
+		}
+		res, err := tx.ExecContext(ctx, `DELETE FROM assets`)
+		if err != nil {
+			return 0, err
+		}
+		pruned, _ = res.RowsAffected()
+	} else {
+		ph := strings.TrimSuffix(strings.Repeat("?,", len(keepArgs)), ",")
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM asset_keywords WHERE asset_id IN (SELECT id FROM assets WHERE folder_id NOT IN (`+ph+`))`,
+			keepArgs...,
+		); err != nil {
+			return 0, err
+		}
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM asset_feed_state WHERE asset_id IN (SELECT id FROM assets WHERE folder_id NOT IN (`+ph+`))`,
+			keepArgs...,
+		); err != nil {
+			return 0, err
+		}
+		res, err := tx.ExecContext(ctx, `DELETE FROM assets WHERE folder_id NOT IN (`+ph+`)`, keepArgs...)
+		if err != nil {
+			return 0, err
+		}
+		pruned, _ = res.RowsAffected()
+	}
+
 	if err := tx.Commit(); err != nil {
-		return err
+		return 0, err
 	}
 
 	idx.mu.Lock()
 	idx.folders = next
 	idx.mu.Unlock()
-	return nil
+	return pruned, nil
 }
 
 func initSchema(db *sql.DB) error {
@@ -1454,16 +1647,11 @@ func (idx *Index) ResetIndex(ctx context.Context) error {
 	return idx.ScanAll(ctx)
 }
 
-func computeSourceRevision(filePath string, size, mtimeNs int64) string {
+func computeSourceRevisionFromPrefix(size, mtimeNs int64, prefix []byte) string {
 	h := sha256.New()
 	_, _ = fmt.Fprintf(h, "%d:%d:", size, mtimeNs)
-	if f, err := os.Open(filePath); err == nil {
-		var buf [4096]byte
-		n, _ := io.ReadFull(f, buf[:])
-		if n > 0 {
-			h.Write(buf[:n])
-		}
-		_ = f.Close()
+	if len(prefix) > 0 {
+		h.Write(prefix)
 	}
 	return hex.EncodeToString(h.Sum(nil)[:12])
 }

@@ -74,6 +74,9 @@ func (l *Lock) Release() error {
 
 // Held reports whether a live process currently owns dataDir.
 func Held(dataDir string) bool {
+	if _, err := os.Stat(filepath.Join(dataDir, lockName)); errors.Is(err, os.ErrNotExist) {
+		return false
+	}
 	l, err := Acquire(dataDir)
 	if err != nil {
 		return errors.Is(err, ErrLocked)
@@ -117,9 +120,17 @@ type Status struct {
 	ExitCode    int       `json:"exitCode,omitempty"`
 	StartedAt   time.Time `json:"startedAt"`
 	UpdatedAt   time.Time `json:"updatedAt"`
-	// IndexedAssets is the asset count when the server started listening
-	// and again after each full scan.
+	// IndexedAssets is the asset count when the server started listening,
+	// periodically during scans, and again after each scan finishes.
 	IndexedAssets int `json:"indexedAssets"`
+	// Scanning is true while a background scan is running.
+	Scanning bool `json:"scanning,omitempty"`
+	// LastScanError records the most recent scan failure, cleared when a
+	// subsequent ScanAll completes without error.
+	LastScanError string `json:"lastScanError,omitempty"`
+	// LoadedFolders records the folder root paths the running server actually
+	// loaded (non-nil empty slice when 0 folders are loaded; nil when unset).
+	LoadedFolders []string `json:"loadedFolders"`
 	// MagicDNS is whether the node's own tailnet resolver answers for FQDN
 	// with the node's address (what other tailnet devices will resolve).
 	MagicDNS *Check `json:"magicDns,omitempty"`
@@ -148,7 +159,15 @@ func WriteStatus(dataDir string, st Status) error {
 	if err := os.WriteFile(tmp, b, 0o600); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, StatusPath(dataDir)); err != nil {
+	target := StatusPath(dataDir)
+	for attempt := 0; attempt < 5; attempt++ {
+		err = os.Rename(tmp, target)
+		if err == nil || !isSharingViolation(err) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}
@@ -157,7 +176,18 @@ func WriteStatus(dataDir string, st Status) error {
 
 // ReadStatus returns the last status written for dataDir, if any.
 func ReadStatus(dataDir string) (Status, bool) {
-	raw, err := os.ReadFile(StatusPath(dataDir))
+	path := StatusPath(dataDir)
+	var (
+		raw []byte
+		err error
+	)
+	for attempt := 0; attempt < 5; attempt++ {
+		raw, err = os.ReadFile(path)
+		if err == nil || !isSharingViolation(err) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	if err != nil {
 		return Status{}, false
 	}

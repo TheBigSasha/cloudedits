@@ -24,16 +24,35 @@ import (
 // A folder that cannot be scanned does not stop the others; their errors are
 // returned joined.
 func (idx *Index) ScanAll(ctx context.Context) error {
+	obs := idx.scanObserver()
+	if obs.OnStart != nil {
+		obs.OnStart()
+	}
 	var errs []error
 	for _, f := range idx.Folders() {
 		if err := idx.ScanFolder(ctx, f); err != nil {
 			if ctx.Err() != nil {
+				if obs.OnFinish != nil {
+					cnt, cerr := idx.Count(context.Background(), Filter{})
+					if cerr != nil {
+						cnt = -1
+					}
+					obs.OnFinish(cnt, ctx.Err())
+				}
 				return ctx.Err()
 			}
 			errs = append(errs, err)
 		}
 	}
-	return errors.Join(errs...)
+	joined := errors.Join(errs...)
+	if obs.OnFinish != nil {
+		cnt, cerr := idx.Count(context.Background(), Filter{})
+		if cerr != nil {
+			cnt = -1
+		}
+		obs.OnFinish(cnt, joined)
+	}
+	return joined
 }
 
 // fileStamp is the cheap identity of an indexed file: when all four values
@@ -77,9 +96,13 @@ type assetRow struct {
 	prev  fileStamp
 }
 
-// scanBatchSize bounds how many rows one write transaction carries, and so
-// how long a scan holds the index write lock away from POST /ops.
-const scanBatchSize = 64
+// firstScanBatchSize flushes an early small batch so UI/status callers see live
+// indexing progress immediately on large or remote folders; scanBatchSize
+// bounds subsequent write transactions away from POST /ops.
+const (
+	firstScanBatchSize = 16
+	scanBatchSize      = 64
+)
 
 // ScanFolder scans a single configured folder strictly read-only.
 //
@@ -105,13 +128,27 @@ func (idx *Index) ScanFolder(ctx context.Context, fc config.FolderConfig) error 
 	seen := make(map[string]struct{}, len(known))
 	pending := make([]assetRow, 0, scanBatchSize)
 	var busy []assetRow
+	flushedFirst := false
+	reportProgress := func() {
+		obs := idx.scanObserver()
+		if obs.OnProgress == nil {
+			return
+		}
+		if cnt, cerr := idx.Count(ctx, Filter{}); cerr == nil {
+			obs.OnProgress(cnt)
+		}
+	}
 	flush := func() error {
 		if len(pending) == 0 {
 			return nil
 		}
-		skipped, err := idx.upsertRows(ctx, fc, sidecarRoot, pending)
+		skipped, committed, err := idx.upsertRows(ctx, fc, sidecarRoot, pending)
 		busy = append(busy, skipped...)
 		pending = pending[:0]
+		flushedFirst = true
+		if err == nil && committed > 0 {
+			reportProgress()
+		}
 		return err
 	}
 
@@ -161,7 +198,11 @@ func (idx *Index) ScanFolder(ctx context.Context, fc config.FolderConfig) error 
 		row := idx.buildRow(fc, sidecarRoot, assetID, p, relPosix, stamp, info)
 		row.known, row.prev = indexed, cur
 		pending = append(pending, row)
-		if len(pending) >= scanBatchSize {
+		batchLimit := scanBatchSize
+		if !flushedFirst {
+			batchLimit = firstScanBatchSize
+		}
+		if len(pending) >= batchLimit {
 			return flush()
 		}
 		return nil
@@ -181,8 +222,13 @@ func (idx *Index) ScanFolder(ctx context.Context, fc config.FolderConfig) error 
 			return ctx.Err()
 		case <-time.After(scanBusyRetryDelay):
 		}
-		if busy, err = idx.upsertRows(ctx, fc, sidecarRoot, busy); err != nil {
+		var committed int
+		busy, committed, err = idx.upsertRows(ctx, fc, sidecarRoot, busy)
+		if err != nil {
 			return err
+		}
+		if committed > 0 {
+			reportProgress()
 		}
 	}
 
@@ -196,6 +242,14 @@ func (idx *Index) ScanFolder(ctx context.Context, fc config.FolderConfig) error 
 	if len(staleIDs) == 0 {
 		return nil
 	}
+	if err := idx.pruneStaleAssets(ctx, staleIDs); err != nil {
+		return err
+	}
+	reportProgress()
+	return nil
+}
+
+func (idx *Index) pruneStaleAssets(ctx context.Context, staleIDs []string) error {
 	idx.writeMu.Lock()
 	defer idx.writeMu.Unlock()
 	tx, err := idx.db.BeginTx(ctx, nil)
@@ -285,8 +339,8 @@ func (idx *Index) buildRow(
 	stamp fileStamp,
 	info fs.FileInfo,
 ) assetRow {
-	width, height, hasGainMap := thumb.ProbeImageHeader(absPath)
-	exifMeta := thumb.ProbeEXIF(absPath)
+	probe := thumb.ProbeAsset(absPath)
+	exifMeta := probe.EXIF
 	capturedAt := exifMeta.CapturedAt
 	if capturedAt == "" {
 		capturedAt = info.ModTime().UTC().Format(time.RFC3339Nano)
@@ -306,11 +360,11 @@ func (idx *Index) buildRow(
 		relPosix:    relPosix,
 		absPath:     absPath,
 		stamp:       stamp,
-		sourceRev:   computeSourceRevision(absPath, stamp.sizeBytes, stamp.mtimeNs),
-		width:       width,
-		height:      height,
+		sourceRev:   computeSourceRevisionFromPrefix(stamp.sizeBytes, stamp.mtimeNs, probe.SourcePrefix),
+		width:       probe.Width,
+		height:      probe.Height,
 		orientation: orientation,
-		hasGainMap:  hasGainMap,
+		hasGainMap:  probe.HasGainMap,
 		capturedAt:  capturedAt,
 		exifJSON:    exifJSON,
 		sidecar:     idx.readSidecarView(fc.Path, sidecarRoot, relPosix),
@@ -320,7 +374,7 @@ func (idx *Index) buildRow(
 // upsertRows writes one batch of rows in a single transaction and journals
 // what the batch shows was changed outside the op stream. Rows of assets whose
 // ops are being committed right now are returned untouched in skipped.
-func (idx *Index) upsertRows(ctx context.Context, fc config.FolderConfig, sidecarRoot string, rows []assetRow) (skipped []assetRow, err error) {
+func (idx *Index) upsertRows(ctx context.Context, fc config.FolderConfig, sidecarRoot string, rows []assetRow) (skipped []assetRow, committed int, err error) {
 	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
 
 	idx.writeMu.Lock()
@@ -328,7 +382,7 @@ func (idx *Index) upsertRows(ctx context.Context, fc config.FolderConfig, sideca
 
 	tx, err := idx.db.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
@@ -361,7 +415,9 @@ func (idx *Index) upsertRows(ctx context.Context, fc config.FolderConfig, sideca
 			row.stamp.sidecarMtimeNs = now
 			row.sidecar = idx.readSidecarView(fc.Path, sidecarRoot, row.relPosix)
 		}
-		row.stamp.thumbStamp = sidecar.EditThumbnailStamp(sidecarRoot, row.relPosix)
+		if row.known {
+			row.stamp.thumbStamp = sidecar.EditThumbnailStamp(sidecarRoot, row.relPosix)
+		}
 		sc := row.sidecar
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO assets(
@@ -392,30 +448,31 @@ func (idx *Index) upsertRows(ctx context.Context, fc config.FolderConfig, sideca
 			row.stamp.sizeBytes, row.stamp.mtimeNs, sc.hash, row.sourceRev, row.width, row.height, row.orientation, boolInt(row.hasGainMap),
 			row.capturedAt, nowStr, sc.editedAt, sc.rating, sc.flag, sc.label, boolInt(sc.edited), row.exifJSON, row.stamp.sidecarMtimeNs,
 		); err != nil {
-			return nil, fmt.Errorf("index %s: %w", row.relPosix, err)
+			return nil, 0, fmt.Errorf("index %s: %w", row.relPosix, err)
 		}
 		if err := replaceKeywordsTx(ctx, tx, row.id, sc.keywords); err != nil {
-			return nil, fmt.Errorf("index keywords of %s: %w", row.relPosix, err)
+			return nil, 0, fmt.Errorf("index keywords of %s: %w", row.relPosix, err)
 		}
 
 		seq, err := idx.journalOutsideChangesTx(ctx, tx, row)
 		if err != nil {
-			return nil, fmt.Errorf("journal %s: %w", row.relPosix, err)
+			return nil, 0, fmt.Errorf("journal %s: %w", row.relPosix, err)
 		}
 		headSeq = max(headSeq, seq)
+		committed++
 	}
 
 	floor := idx.journalFloor
 	if headSeq > 0 {
 		if floor, err = idx.pruneJournalTx(ctx, tx, headSeq); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	idx.journalFloor = floor
-	return skipped, nil
+	return skipped, committed, nil
 }
 
 // journalOutsideChangesTx compares what the scan found for one asset with

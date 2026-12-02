@@ -292,3 +292,51 @@ func TestPickFolderBrowseAndRemoveEndpoints(t *testing.T) {
 		t.Fatalf("ConfigChanged count = %d, want 2", st.changed)
 	}
 }
+
+func TestSetupUIServerStateSurfacesScanAndFolderDiagnostics(t *testing.T) {
+	indexed := 17
+	st := &stubState{
+		cfg: config.Default(t.TempDir()),
+		server: ServerState{
+			Enrolled:       true,
+			Running:        true,
+			State:          "serving",
+			URL:            "https://library.example.ts.net",
+			Indexed:        &indexed,
+			Scanning:       true,
+			LastScanError:  "folder \"nas\" unavailable",
+			LoadedFolders:  []string{},
+			FolderMismatch: true,
+		},
+	}
+	ts := httptest.NewServer(Handler(st))
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/api/state")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+
+	srv, ok := payload["server"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing server object in /api/state: %+v", payload)
+	}
+	if srv["scanning"] != true {
+		t.Errorf("server.scanning = %v, want true", srv["scanning"])
+	}
+	if srv["lastScanError"] != "folder \"nas\" unavailable" {
+		t.Errorf("server.lastScanError = %v", srv["lastScanError"])
+	}
+	loaded, ok := srv["loadedFolders"].([]any)
+	if !ok || len(loaded) != 0 {
+		t.Errorf("server.loadedFolders = %#v, want non-nil empty array []", srv["loadedFolders"])
+	}
+	if srv["folderMismatch"] != true {
+		t.Errorf("server.folderMismatch = %v, want true", srv["folderMismatch"])
+	}
+}

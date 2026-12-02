@@ -95,7 +95,11 @@ func SafeJoinRel(baseDir, relPosix string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if absFull != absBase && !strings.HasPrefix(absFull, absBase+string(filepath.Separator)) {
+	prefix := absBase
+	if !strings.HasSuffix(prefix, string(filepath.Separator)) {
+		prefix += string(filepath.Separator)
+	}
+	if absFull != absBase && !strings.HasPrefix(absFull, prefix) {
 		return "", fmt.Errorf("path escape rejected for %q", relPosix)
 	}
 	return full, nil

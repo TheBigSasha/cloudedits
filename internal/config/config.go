@@ -13,6 +13,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
+	"time"
 )
 
 // FolderConfig defines one configured photo root folder.
@@ -111,7 +113,18 @@ func Load(dataDir string) (*Config, error) {
 	if dataDir == "" {
 		dataDir = DefaultDataDir()
 	}
-	raw, err := os.ReadFile(ConfigPath(dataDir))
+	path := ConfigPath(dataDir)
+	var (
+		raw []byte
+		err error
+	)
+	for attempt := 0; attempt < 5; attempt++ {
+		raw, err = os.ReadFile(path)
+		if err == nil || !isWindowsSharingError(err) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	if errors.Is(err, os.ErrNotExist) {
 		return Default(dataDir), nil
 	}
@@ -160,7 +173,44 @@ func Save(cfg *Config) error {
 	if err := os.WriteFile(tmp, b, 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, ConfigPath(cfg.DataDir))
+	target := ConfigPath(cfg.DataDir)
+	for attempt := 0; attempt < 5; attempt++ {
+		err = os.Rename(tmp, target)
+		if err == nil || !isWindowsSharingError(err) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func isWindowsSharingError(err error) bool {
+	if runtime.GOOS != "windows" || err == nil {
+		return false
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		// ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33)
+		return errno == 5 || errno == 32 || errno == 33
+	}
+	return false
+}
+
+// SameFolderPath compares two folder paths using host case rules.
+func SameFolderPath(a, b string) bool {
+	return sameFolderPathForOS(runtime.GOOS, a, b)
+}
+
+func sameFolderPathForOS(goos, a, b string) bool {
+	ca, cb := filepath.Clean(a), filepath.Clean(b)
+	if goos == "windows" {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
 }
 
 // AddFolder adds a photo folder cleanly (deduplicated by absolute path).
@@ -177,15 +227,30 @@ func (c *Config) AddFolder(folderPath, label string) (FolderConfig, error) {
 		return FolderConfig{}, fmt.Errorf("%s is not a directory", abs)
 	}
 	for _, existing := range c.Folders {
-		if existing.Path == abs {
+		if SameFolderPath(existing.Path, abs) {
 			return existing, nil
 		}
 	}
 	if strings.TrimSpace(label) == "" {
 		label = filepath.Base(abs)
 	}
+	id := ""
+	for n := len(c.Folders); ; n++ {
+		cand := MakeFolderID(label, n)
+		collision := false
+		for _, existing := range c.Folders {
+			if existing.ID == cand {
+				collision = true
+				break
+			}
+		}
+		if !collision {
+			id = cand
+			break
+		}
+	}
 	fc := FolderConfig{
-		ID:    MakeFolderID(label, len(c.Folders)),
+		ID:    id,
 		Path:  abs,
 		Label: label,
 	}
@@ -199,7 +264,7 @@ func (c *Config) RemoveFolder(target string) bool {
 	kept := make([]FolderConfig, 0, len(c.Folders))
 	removed := false
 	for _, f := range c.Folders {
-		if f.Path == target || f.Path == abs || f.ID == target || f.Label == target {
+		if SameFolderPath(f.Path, target) || SameFolderPath(f.Path, abs) || f.ID == target || f.Label == target {
 			removed = true
 			continue
 		}

@@ -22,6 +22,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"time"
 )
 
 // Default names. The launchd label matches the macOS app bundle identifier.
@@ -119,6 +120,7 @@ func WithoutSecrets(environ []string) []string {
 
 func execRunner(ctx context.Context, name string, args ...string) (string, int, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.WaitDelay = 2 * time.Second
 	cmd.Env = WithoutSecrets(os.Environ())
 	out, err := cmd.CombinedOutput()
 	code := 0
@@ -128,6 +130,19 @@ func execRunner(ctx context.Context, name string, args ...string) (string, int, 
 		err = nil
 	}
 	return string(out), code, err
+}
+
+func specDataDir(spec Spec) string {
+	for i := 0; i < len(spec.Args); i++ {
+		a := spec.Args[i]
+		if a == "--data-dir" && i+1 < len(spec.Args) {
+			return strings.TrimSpace(spec.Args[i+1])
+		}
+		if v, ok := strings.CutPrefix(a, "--data-dir="); ok {
+			return strings.TrimSpace(v)
+		}
+	}
+	return strings.TrimSpace(spec.WorkingDir)
 }
 
 // ResolveExecutable returns the path a service should start. exe is the

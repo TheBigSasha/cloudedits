@@ -70,11 +70,70 @@ func TestSupportedFormatsAndExclusions(t *testing.T) {
 		"notes.txt",
 		"IMG_0001.ARW.edits",
 		"movie.mp4",
+		"Thumbs.db",
+		"thumbs.db",
 	}
 	for _, f := range excluded {
 		if IsSupportedFile(f) {
 			t.Errorf("expected %q to be excluded", f)
 		}
+	}
+}
+
+func TestUppercaseAndMixedCaseExtensionsAndWindowsExclusions(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  bool
+		kind string
+	}{
+		{"DSC0001.ARW", true, "raw"},
+		{"IMG_0001.CR3", true, "raw"},
+		{"IMG_0001.CR2", true, "raw"},
+		{"L1000001.DNG", true, "raw"},
+		{"DSC_0001.NEF", true, "raw"},
+		{"DSCF0001.RAF", true, "raw"},
+		{"P1000001.ORF", true, "raw"},
+		{"P1000001.RW2", true, "raw"},
+		{"IMG_0001.HIF", false, "image"},
+		{"IMG_0001.HEIC", false, "image"},
+		{"IMG_0001.JPG", false, "jpeg"},
+		{"IMG_0001.Jpg", false, "jpeg"},
+		{"IMG_0001.AvIf", false, "image"},
+		{"IMG_0001.ExR", false, "exr"},
+	}
+	for _, tc := range cases {
+		if !IsSupportedFile(tc.name) {
+			t.Errorf("IsSupportedFile(%q) = false, want true", tc.name)
+		}
+		if IsRAW(tc.name) != tc.raw {
+			t.Errorf("IsRAW(%q) = %v, want %v", tc.name, !tc.raw, tc.raw)
+		}
+		if Kind(tc.name) != tc.kind {
+			t.Errorf("Kind(%q) = %q, want %q", tc.name, Kind(tc.name), tc.kind)
+		}
+		if MIME(tc.name) == "application/octet-stream" {
+			t.Errorf("MIME(%q) returned octet-stream", tc.name)
+		}
+	}
+
+	for _, skip := range []string{
+		"$RECYCLE.BIN",
+		"$recycle.bin",
+		"System Volume Information",
+		"system volume information",
+		"Recovery",
+		"Config.Msi",
+		"Thumbs.db",
+		"THUMBS.DB",
+		".hdrtoys",
+		"._DSC0001.ARW",
+	} {
+		if !ShouldSkipName(skip) {
+			t.Errorf("ShouldSkipName(%q) = false, want true", skip)
+		}
+	}
+	if ShouldSkipName("DCIM") || ShouldSkipName("vancouver, mtv, thanksgiving 2026") {
+		t.Errorf("ShouldSkipName skipped normal photo folder")
 	}
 }
 

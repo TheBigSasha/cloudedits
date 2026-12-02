@@ -40,6 +40,30 @@ func notificationCostsADescriptorPerFile(goos string) bool {
 	}
 }
 
+type dirWatcher interface {
+	Add(name string) error
+	Close() error
+	EventChan() <-chan fsnotify.Event
+	ErrorChan() <-chan error
+}
+
+type fsnotifyDirWatcher struct {
+	w *fsnotify.Watcher
+}
+
+func (f fsnotifyDirWatcher) Add(name string) error            { return f.w.Add(name) }
+func (f fsnotifyDirWatcher) Close() error                     { return f.w.Close() }
+func (f fsnotifyDirWatcher) EventChan() <-chan fsnotify.Event { return f.w.Events }
+func (f fsnotifyDirWatcher) ErrorChan() <-chan error          { return f.w.Errors }
+
+var newDirWatcher = func() (dirWatcher, error) {
+	w, err := fsnotify.NewWatcher()
+	if err != nil {
+		return nil, err
+	}
+	return fsnotifyDirWatcher{w: w}, nil
+}
+
 // Watch keeps the index in step with the configured folders and their
 // sidecar trees until ctx is cancelled, so files and edits made outside this
 // process appear without a restart. It blocks; when it returns no scan is
@@ -51,33 +75,67 @@ func notificationCostsADescriptorPerFile(goos string) bool {
 // is missed.
 func (idx *Index) Watch(ctx context.Context) error {
 	var (
-		events <-chan fsnotify.Event
-		errs   <-chan error
-		addDir = func(string) {}
+		watcher dirWatcher
+		events  <-chan fsnotify.Event
+		errs    <-chan error
 	)
-	polling := watchByPolling
-	if !polling {
-		watcher, err := fsnotify.NewWatcher()
-		if err != nil {
-			return err
+	closeWatcher := func() {
+		if watcher != nil {
+			_ = watcher.Close()
+			watcher = nil
 		}
-		defer func() { _ = watcher.Close() }()
-		events, errs = watcher.Events, watcher.Errors
-		addDir = func(root string) { addWatchTree(watcher, root) }
+		events, errs = nil, nil
+	}
+	defer closeWatcher()
+
+	polling := watchByPolling
+	syncWatches := func() {
+		if watchByPolling {
+			closeWatcher()
+			polling = true
+			return
+		}
+		closeWatcher()
+		w, err := newDirWatcher()
+		if err != nil {
+			polling = true
+			return
+		}
+		watched := map[string]struct{}{}
 		for _, fc := range idx.Folders() {
-			addDir(fc.Path)
+			if err := addWatchTree(w, fc.Path, watched); err != nil {
+				_ = w.Close()
+				polling = true
+				return
+			}
 			if sRoot := sidecar.SidecarRoot(fc.Path, fc.ID, idx.sidecarDir); isDir(sRoot) {
-				addDir(sRoot)
+				if err := addWatchTree(w, sRoot, watched); err != nil {
+					_ = w.Close()
+					polling = true
+					return
+				}
 			}
 		}
+		watcher = w
+		events, errs = w.EventChan(), w.ErrorChan()
+		polling = false
 	}
 
+	// Drain any SetFolders signal produced before Watch started so the initial
+	// watch registration below uses the latest configured folders once.
+	select {
+	case <-idx.foldersChanged:
+	default:
+	}
+	syncWatches()
+
 	var (
-		timer    *time.Timer
-		fire     <-chan time.Time
-		scanDone chan time.Duration
-		dirty    = true // first scan closes the gap since the caller's last one
-		earliest time.Time
+		timer        *time.Timer
+		fire         <-chan time.Time
+		scanDone     chan time.Duration
+		dirty        = true // first scan closes the gap since the caller's last one
+		foldersDirty bool
+		earliest     time.Time
 	)
 	stopTimer := func() {
 		if timer != nil {
@@ -106,16 +164,28 @@ func (idx *Index) Watch(ctx context.Context) error {
 			}
 			return nil
 
+		case <-idx.foldersChanged:
+			syncWatches()
+			dirty = true
+			foldersDirty = true
+			earliest = time.Time{}
+			if scanDone == nil {
+				stopTimer()
+				arm(0)
+			}
+
 		case ev, ok := <-events:
 			if !ok {
-				events = nil
+				closeWatcher()
+				polling = true
+				arm(watchPollEvery)
 				continue
 			}
-			if ev.Has(fsnotify.Create) && isDir(ev.Name) {
-				addDir(ev.Name)
-			}
-			if strings.Contains(ev.Name, string(filepath.Separator)+".tmp"+string(filepath.Separator)) {
+			if isIgnoredWatchPath(ev.Name) {
 				continue
+			}
+			if ev.Has(fsnotify.Create) && isDir(ev.Name) && watcher != nil {
+				_ = addWatchTree(watcher, ev.Name, nil)
 			}
 			dirty = true
 			arm(watchDebounce)
@@ -131,10 +201,11 @@ func (idx *Index) Watch(ctx context.Context) error {
 
 		case <-fire:
 			timer, fire = nil, nil
-			if !dirty && !polling {
+			if !dirty && !polling && !foldersDirty {
 				continue
 			}
 			dirty = false
+			foldersDirty = false
 			done := make(chan time.Duration, 1)
 			scanDone = done
 			go func() {
@@ -145,6 +216,12 @@ func (idx *Index) Watch(ctx context.Context) error {
 
 		case took := <-scanDone:
 			scanDone = nil
+			if foldersDirty {
+				foldersDirty = false
+				earliest = time.Time{}
+				arm(0)
+				continue
+			}
 			pause := min(took*watchBackoffFactor, watchMaxInterval)
 			earliest = time.Now().Add(pause)
 			switch {
@@ -162,18 +239,63 @@ func isDir(path string) bool {
 	return err == nil && info.IsDir()
 }
 
+func shouldSkipWatchDir(base string) bool {
+	if base == ".tmp" || base == ".quarantine" || strings.HasPrefix(base, "._") {
+		return true
+	}
+	switch strings.ToLower(base) {
+	case "$recycle.bin", "system volume information", "recovery", "config.msi":
+		return true
+	}
+	return false
+}
+
+func isIgnoredWatchPath(name string) bool {
+	sep := string(filepath.Separator)
+	if strings.Contains(name, sep+".tmp"+sep) || strings.Contains(name, sep+".quarantine"+sep) {
+		return true
+	}
+	return shouldSkipWatchDir(filepath.Base(name))
+}
+
 // addWatchTree registers root and every directory below it, skipping the
-// sidecar store's scratch and quarantine areas.
-func addWatchTree(watcher *fsnotify.Watcher, root string) {
-	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || !d.IsDir() {
+// sidecar store's scratch and quarantine areas. Failure on root itself is
+// returned so callers can fall back to polling on unsupported shares.
+func addWatchTree(watcher dirWatcher, root string, watched map[string]struct{}) error {
+	var rootErr error
+	walkErr := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if p == root {
+				rootErr = err
+				return err
+			}
 			return nil //nolint:nilerr // best-effort directory watcher registration
 		}
-		base := d.Name()
-		if base == ".tmp" || base == ".quarantine" || strings.HasPrefix(base, "._") {
+		if !d.IsDir() {
+			return nil
+		}
+		if p != root && shouldSkipWatchDir(d.Name()) {
 			return filepath.SkipDir
 		}
-		_ = watcher.Add(p)
+		if watched != nil {
+			if _, ok := watched[p]; ok {
+				return nil
+			}
+		}
+		if addErr := watcher.Add(p); addErr != nil {
+			if p == root {
+				rootErr = addErr
+				return addErr
+			}
+			return nil //nolint:nilerr // best-effort subdirectory watcher registration
+		}
+		if watched != nil {
+			watched[p] = struct{}{}
+		}
 		return nil
 	})
+	if rootErr != nil {
+		return rootErr
+	}
+	return walkErr
 }
