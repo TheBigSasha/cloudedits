@@ -37,6 +37,16 @@ type ServerState struct {
 	Error   string `json:"error,omitempty"`
 	URL     string `json:"url,omitempty"`
 	Indexed *int   `json:"indexed,omitempty"`
+	// Scanning is true while the running server is scanning photo folders.
+	Scanning bool `json:"scanning,omitempty"`
+	// LastScanError records the most recent scan error reported by the server.
+	LastScanError string `json:"lastScanError,omitempty"`
+	// LoadedFolders records the folder paths currently loaded by the running
+	// server (non-nil empty slice when 0 folders are loaded; nil when unset).
+	LoadedFolders []string `json:"loadedFolders"`
+	// FolderMismatch is true when the running server's loaded folders differ
+	// from the folders saved in config.json.
+	FolderMismatch bool `json:"folderMismatch,omitempty"`
 	// HTTPS and MagicDNS are the server's own reachability checks; nil
 	// until it has run them.
 	HTTPS    *Check `json:"https,omitempty"`

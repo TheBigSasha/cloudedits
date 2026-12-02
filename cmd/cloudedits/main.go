@@ -32,6 +32,7 @@ import (
 	"github.com/thebigsasha/cloudedits/internal/index"
 	"github.com/thebigsasha/cloudedits/internal/qr"
 	"github.com/thebigsasha/cloudedits/internal/runstate"
+	"github.com/thebigsasha/cloudedits/internal/service"
 	"github.com/thebigsasha/cloudedits/internal/setupui"
 	"github.com/thebigsasha/cloudedits/internal/sidecar"
 	"github.com/thebigsasha/cloudedits/internal/thumb"
@@ -350,10 +351,16 @@ func cmdServe(args []string) int {
 	if *ownerUserID > 0 {
 		cfg.OwnerUserID = *ownerUserID
 	}
+	var cliExtra []config.FolderConfig
 	for _, f := range folders {
-		if _, err := cfg.AddFolder(f, ""); err != nil {
+		before := len(cfg.Folders)
+		fc, err := cfg.AddFolder(f, "")
+		if err != nil {
 			fmt.Fprintf(os.Stderr, "folder %q: %v\n", f, err)
 			return exitStorage
+		}
+		if len(cfg.Folders) > before {
+			cliExtra = append(cliExtra, fc)
 		}
 	}
 
@@ -383,6 +390,8 @@ func cmdServe(args []string) int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	bindStatusScanObserver(idx, status)
 
 	sessions := auth.NewSessionManager(30 * time.Minute)
 	staticToken, mustUseToken := resolveTokenAuth(cfg, *token, *requireToken)
@@ -474,8 +483,10 @@ func cmdServe(args []string) int {
 	logf := func(format string, args ...any) { fmt.Fprintf(os.Stderr, format+"\n", args...) }
 	warnUnwritableSidecars(cfg, logf)
 	cnt, _ := idx.Count(ctx, index.Filter{})
+	loadedFolders := folderPaths(idx.Folders())
 	status.update(func(st *runstate.Status) {
 		st.State, st.URL, st.ListenAddr, st.IndexedAssets = runstate.StateServing, pubURL, ln.Addr().String(), cnt
+		st.LoadedFolders = loadedFolders
 		st.Mode = "listen"
 		if tsNode != nil {
 			st.Mode, st.FQDN, st.TailscaleIP = "tsnet", tsNode.FQDN(), tsNode.TailscaleIP()
@@ -484,18 +495,23 @@ func cmdServe(args []string) int {
 	if tsNode != nil {
 		go selfCheckLoop(ctx, tsNode, status, logf)
 	}
+	reloadCtx, cancelReload := context.WithCancel(ctx)
+	var reloadWG sync.WaitGroup
+	reloadWG.Add(1)
+	go func() {
+		defer reloadWG.Done()
+		configReloadLoop(reloadCtx, cfg.DataDir, cliExtra, idx, status, logf)
+	}()
+	defer func() {
+		cancelReload()
+		reloadWG.Wait()
+	}()
 	if tsNode != nil && tsNode.TailscaleIP() != "" {
-		logf("cloudedits %s serving %s (Tailscale IP %s, %d assets already indexed, %d folders)", version, pubURL, tsNode.TailscaleIP(), cnt, len(cfg.Folders))
+		logf("cloudedits %s serving %s (Tailscale IP %s, %d assets already indexed, %d folders)", version, pubURL, tsNode.TailscaleIP(), cnt, len(loadedFolders))
 	} else {
-		logf("cloudedits %s serving %s (%d assets already indexed, %d folders)", version, pubURL, cnt, len(cfg.Folders))
+		logf("cloudedits %s serving %s (%d assets already indexed, %d folders)", version, pubURL, cnt, len(loadedFolders))
 	}
-	scanned := reportingIndexer{Index: idx, after: func() {
-		n, err := idx.Count(context.Background(), index.Filter{})
-		if err == nil {
-			status.update(func(st *runstate.Status) { st.IndexedAssets = n })
-		}
-	}}
-	if err := serveUntilDone(ctx, ln, apiSrv, scanned, !*noWatch, logf); err != nil {
+	if err := serveUntilDone(ctx, ln, apiSrv, idx, !*noWatch, logf); err != nil {
 		return fail(exitStorage, "serve error: %v", err)
 	}
 	status.update(func(st *runstate.Status) { st.State = runstate.StateStopped })
@@ -580,12 +596,8 @@ func cmdStatus(args []string) int {
 		return failOut(*jsonOut, exitStorage, "load config failed", err)
 	}
 	indexed := 0
-	idxPath := filepath.Join(cfg.DataDir, "index.db")
-	if _, statErr := os.Stat(idxPath); statErr == nil {
-		if idx, oerr := index.Open(idxPath, cfg.SidecarDir, cfg.Folders, sidecar.NewStore()); oerr == nil {
-			indexed, _ = idx.Count(context.Background(), index.Filter{})
-			_ = idx.Close()
-		}
+	if cnt, rerr := readIndexCountBounded(context.Background(), cfg.DataDir, doctorCheckTimeout); rerr == nil {
+		indexed = cnt
 	}
 	sidecarMode := "inside (.hdrtoys/)"
 	if cfg.SidecarDir != "" {
@@ -655,6 +667,45 @@ func cmdDoctor(args []string) int {
 	return code
 }
 
+var (
+	doctorCheckTimeout   = 5 * time.Second
+	doctorReadDir        = os.ReadDir
+	doctorProbeWritable  = probeWritable
+	doctorReadIndexCount = index.ReadCount
+)
+
+func callWithTimeout[T any](ctx context.Context, timeout time.Duration, fn func(context.Context) (T, error)) (T, error) {
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	subCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	type res struct {
+		val T
+		err error
+	}
+	ch := make(chan res, 1)
+	go func() {
+		v, err := fn(subCtx)
+		ch <- res{val: v, err: err}
+	}()
+	select {
+	case r := <-ch:
+		return r.val, r.err
+	case <-subCtx.Done():
+		var zero T
+		return zero, subCtx.Err()
+	}
+}
+
+func readIndexCountBounded(ctx context.Context, dataDir string, timeout time.Duration) (int, error) {
+	idxPath := filepath.Join(dataDir, "index.db")
+	readCount := doctorReadIndexCount
+	return callWithTimeout(ctx, timeout, func(cctx context.Context) (int, error) {
+		return readCount(cctx, idxPath)
+	})
+}
+
 func runDoctor(ctx context.Context, dataDir, probeURL string) []doctorCheck {
 	var checks []doctorCheck
 	add := func(c doctorCheck) {
@@ -668,39 +719,60 @@ func runDoctor(ctx context.Context, dataDir, probeURL string) []doctorCheck {
 	}
 	add(doctorCheck{Name: "config", Status: "ok", Detail: config.ConfigPath(cfg.DataDir)})
 
+	live := runstate.Observe(cfg.DataDir)
+
 	if len(cfg.Folders) == 0 {
 		add(doctorCheck{Name: "folders", Status: "fail", Detail: "no photo folders configured", Fix: "cloudedits folders add <dir>", exit: exitActionRequired})
 	}
+	readDirFn := doctorReadDir
+	probeFn := doctorProbeWritable
 	for _, f := range cfg.Folders {
 		name := "folder:" + f.ID
-		if _, err := os.ReadDir(f.Path); err != nil {
-			c := doctorCheck{Name: name, Status: "fail", Detail: "cannot read " + f.Path + ": " + err.Error(), exit: exitStorage}
-			if runtime.GOOS == "darwin" && errors.Is(err, os.ErrPermission) {
-				c.Fix = "macOS privacy settings denied access; allow cloudedits under System Settings > Privacy & Security > Files and Folders or Full Disk Access"
+		folderPath := f.Path
+		if _, err := callWithTimeout(ctx, doctorCheckTimeout, func(context.Context) ([]os.DirEntry, error) {
+			return readDirFn(folderPath)
+		}); err != nil {
+			detail := "cannot read " + f.Path + ": " + err.Error()
+			fix := ""
+			if errors.Is(err, context.DeadlineExceeded) {
+				detail = fmt.Sprintf("cannot read %s: timed out after %s", f.Path, doctorCheckTimeout)
+				fix = "check that the drive or network share is mounted and awake, then retry"
+			} else if runtime.GOOS == "darwin" && errors.Is(err, os.ErrPermission) {
+				fix = "macOS privacy settings denied access; allow cloudedits under System Settings > Privacy & Security > Files and Folders or Full Disk Access"
 			}
-			add(c)
+			add(doctorCheck{Name: name, Status: "fail", Detail: detail, Fix: fix, exit: exitStorage})
 			continue
 		}
 		sRoot := sidecar.SidecarRoot(f.Path, f.ID, cfg.SidecarDir)
-		if err := probeWritable(filepath.Join(sRoot, ".tmp")); err != nil {
-			add(doctorCheck{Name: name, Status: "fail", Detail: "sidecar directory " + sRoot + " is not writable: " + err.Error(),
-				Fix: "give this user write access to " + sRoot + ", or set --sidecar-dir to a writable directory", exit: exitStorage})
+		probeTarget := filepath.Join(sRoot, ".tmp")
+		if _, err := callWithTimeout(ctx, doctorCheckTimeout, func(context.Context) (struct{}, error) {
+			return struct{}{}, probeFn(probeTarget)
+		}); err != nil {
+			detail := "sidecar directory " + sRoot + " is not writable: " + err.Error()
+			fix := "give this user write access to " + sRoot + ", or set --sidecar-dir to a writable directory"
+			if errors.Is(err, context.DeadlineExceeded) {
+				detail = fmt.Sprintf("sidecar directory %s write check timed out after %s", sRoot, doctorCheckTimeout)
+				fix = "check that the drive or network share is mounted and responsive, or set --sidecar-dir to a local directory"
+			}
+			add(doctorCheck{Name: name, Status: "fail", Detail: detail, Fix: fix, exit: exitStorage})
 			continue
 		}
 		add(doctorCheck{Name: name, Status: "ok", Detail: "readable; sidecars writable in " + sRoot})
 	}
 
-	idx, err := index.Open(filepath.Join(cfg.DataDir, "index.db"), cfg.SidecarDir, cfg.Folders, sidecar.NewStore())
-	if err != nil {
-		add(doctorCheck{Name: "index", Status: "fail", Detail: err.Error(), Fix: "the index is rebuildable: stop the server and delete " + filepath.Join(cfg.DataDir, "index.db*"), exit: exitStorage})
-	} else {
-		cnt, cerr := idx.Count(ctx, index.Filter{})
-		_ = idx.Close()
-		if cerr != nil {
-			add(doctorCheck{Name: "index", Status: "fail", Detail: cerr.Error(), exit: exitStorage})
-		} else {
-			add(doctorCheck{Name: "index", Status: "ok", Detail: fmt.Sprintf("%d assets indexed", cnt)})
+	cnt, cerr := readIndexCountBounded(ctx, cfg.DataDir, doctorCheckTimeout)
+	if cerr != nil {
+		detail := cerr.Error()
+		if errors.Is(cerr, context.DeadlineExceeded) {
+			detail = fmt.Sprintf("index read timed out after %s", doctorCheckTimeout)
 		}
+		add(doctorCheck{Name: "index", Status: "fail", Detail: detail, Fix: "the index is rebuildable: stop the server and delete " + filepath.Join(cfg.DataDir, "index.db*"), exit: exitStorage})
+	} else {
+		detail := fmt.Sprintf("%d assets indexed", cnt)
+		if live.Running && live.Scanning {
+			detail += " (scan in progress)"
+		}
+		add(doctorCheck{Name: "index", Status: "ok", Detail: detail})
 	}
 
 	stateDir := tsnetnode.StateDir(cfg.DataDir)
@@ -712,10 +784,13 @@ func runDoctor(ctx context.Context, dataDir, probeURL string) []doctorCheck {
 			Fix: "create an auth key at https://login.tailscale.com/admin/settings/keys, then: cloudedits setup --tailscale-auth-key-stdin", exit: exitActionRequired})
 	}
 
-	live := runstate.Observe(cfg.DataDir)
 	switch {
 	case live.Running && live.State == runstate.StateServing:
-		add(doctorCheck{Name: "server", Status: "ok", Detail: fmt.Sprintf("pid %d serving %s since %s", live.PID, live.URL, live.StartedAt.Format(time.RFC3339))})
+		detail := fmt.Sprintf("pid %d serving %s since %s", live.PID, live.URL, live.StartedAt.Format(time.RFC3339))
+		if live.Scanning {
+			detail += " (scanning)"
+		}
+		add(doctorCheck{Name: "server", Status: "ok", Detail: detail})
 	case live.Running:
 		add(doctorCheck{Name: "server", Status: "fail", Detail: fmt.Sprintf("pid %d is %s", live.PID, live.State), Fix: "wait a few seconds and run doctor again", exit: exitActionRequired})
 	default:
@@ -726,18 +801,75 @@ func runDoctor(ctx context.Context, dataDir, probeURL string) []doctorCheck {
 		add(doctorCheck{Name: "server", Status: "fail", Detail: detail, Fix: "cloudedits service install (or run: cloudedits " + strings.Join(serveArgs(cfg.DataDir, runtime.GOOS), " ") + ")", exit: exitActionRequired})
 	}
 
-	if svc, err := serviceStatus(ctx, ""); err == nil {
-		if svc.Installed {
-			add(doctorCheck{Name: "service", Status: "ok", Detail: fmt.Sprintf("%s %s (%s)", svc.Manager, svc.Name, svc.Detail)})
-		} else {
-			add(doctorCheck{Name: "service", Status: "warn", Detail: "no " + svc.Manager + " service installed; the library stops when this session ends", Fix: "cloudedits service install"})
+	switch {
+	case live.LastScanError != "" && live.Running:
+		add(doctorCheck{
+			Name:   "scan",
+			Status: "fail",
+			Detail: "last scan failed: " + live.LastScanError,
+			Fix:    "verify configured folders are mounted and readable, then inspect " + serveLogPath(cfg.DataDir),
+			exit:   exitStorage,
+		})
+	case live.LastScanError != "":
+		add(doctorCheck{
+			Name:   "scan",
+			Status: "warn",
+			Detail: "previous server scan error: " + live.LastScanError,
+			Fix:    "verify configured folders are mounted and readable before restarting the server",
+		})
+	case live.Running && live.Scanning:
+		add(doctorCheck{Name: "scan", Status: "ok", Detail: fmt.Sprintf("background scan in progress (%d indexed so far)", live.IndexedAssets)})
+	case live.Running:
+		add(doctorCheck{Name: "scan", Status: "ok", Detail: fmt.Sprintf("idle (%d assets indexed)", live.IndexedAssets)})
+	}
+
+	if live.Running && live.State == runstate.StateServing && live.LoadedFolders != nil {
+		missing, extra := diffLoadedFolders(live.LoadedFolders, cfg.Folders)
+		switch {
+		case len(missing) > 0:
+			add(doctorCheck{
+				Name:   "server_folders",
+				Status: "fail",
+				Detail: fmt.Sprintf("running server is missing configured folder(s) %v (loaded: %v)", missing, live.LoadedFolders),
+				Fix:    "wait a few seconds for live config reload, or restart the service: cloudedits service install",
+				exit:   exitActionRequired,
+			})
+		case len(extra) > 0:
+			add(doctorCheck{
+				Name:   "server_folders",
+				Status: "warn",
+				Detail: fmt.Sprintf("running server loaded extra folder(s) %v not in config.json", extra),
+				Fix:    "wait for live config reload or restart the service if folders were removed from config.json (ignore if started with --folder)",
+			})
+		default:
+			add(doctorCheck{Name: "server_folders", Status: "ok", Detail: fmt.Sprintf("server loaded %d configured folder(s)", len(live.LoadedFolders))})
 		}
+	}
+
+	if svcMgr, mgrErr := newServiceManager(); mgrErr == nil {
+		if svc, err := callWithTimeout(ctx, doctorCheckTimeout, func(cctx context.Context) (service.Status, error) {
+			return svcMgr.Status(cctx, svcMgr.DefaultName())
+		}); err == nil {
+			if svc.Installed {
+				add(doctorCheck{Name: "service", Status: "ok", Detail: fmt.Sprintf("%s %s (%s)", svc.Manager, svc.Name, svc.Detail)})
+			} else {
+				add(doctorCheck{Name: "service", Status: "warn", Detail: "no " + svc.Manager + " service installed; the library stops when this session ends", Fix: "cloudedits service install"})
+			}
+		} else {
+			detail := "service status check failed: " + err.Error()
+			if errors.Is(err, context.DeadlineExceeded) {
+				detail = fmt.Sprintf("service status check timed out after %s", doctorCheckTimeout)
+			}
+			add(doctorCheck{Name: "service", Status: "warn", Detail: detail, Fix: "check service manager responsiveness with: cloudedits service status"})
+		}
+	} else if !errors.Is(mgrErr, service.ErrUnsupported) {
+		add(doctorCheck{Name: "service", Status: "warn", Detail: "service status check failed: " + mgrErr.Error(), Fix: "check service manager responsiveness with: cloudedits service status"})
 	}
 
 	serving := live.Running && live.State == runstate.StateServing
 	switch {
 	case serving && live.Mode == "listen":
-		add(probeCapabilities("listener", "http://"+live.ListenAddr))
+		add(probeCapabilities(ctx, "listener", "http://"+live.ListenAddr))
 	case serving && live.Mode == "tsnet":
 		add(doctorCheck{Name: "listener", Status: "ok", Detail: "HTTPS listener on the tailnet at " + live.FQDN + ":443"})
 		add(selfCheck("magicdns", live.MagicDNS, "Enable MagicDNS at https://login.tailscale.com/admin/dns"))
@@ -753,7 +885,7 @@ func runDoctor(ctx context.Context, dataDir, probeURL string) []doctorCheck {
 	}
 
 	if probeURL != "" {
-		add(probeCapabilities("http_probe", probeURL))
+		add(probeCapabilities(ctx, "http_probe", probeURL))
 	}
 	return checks
 }
@@ -768,9 +900,15 @@ func selfCheck(name string, c *runstate.Check, fix string) doctorCheck {
 	return doctorCheck{Name: name, Status: "ok", Detail: c.Detail + " (checked " + c.CheckedAt.Format(time.RFC3339) + ")"}
 }
 
-func probeCapabilities(name, base string) doctorCheck {
-	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Get(base + "/capabilities")
+func probeCapabilities(ctx context.Context, name, base string) doctorCheck {
+	reqCtx, cancel := context.WithTimeout(ctx, doctorCheckTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, base+"/capabilities", nil)
+	if err != nil {
+		return doctorCheck{Name: name, Status: "fail", Detail: err.Error(), exit: exitActionRequired}
+	}
+	client := &http.Client{Timeout: doctorCheckTimeout}
+	resp, err := client.Do(req)
 	if err != nil {
 		return doctorCheck{Name: name, Status: "fail", Detail: err.Error(), exit: exitActionRequired}
 	}
@@ -1081,6 +1219,14 @@ func (g *guiState) PublicURL() string {
 }
 
 func (g *guiState) IndexedCount() int {
+	if g.dataDir != "" {
+		if cnt, err := readIndexCountBounded(context.Background(), g.dataDir, 2*time.Second); err == nil {
+			g.mu.Lock()
+			g.indexed = cnt
+			g.mu.Unlock()
+			return cnt
+		}
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.indexed
@@ -1089,14 +1235,33 @@ func (g *guiState) IndexedCount() int {
 // Server reports the node, service and server state for the wizard.
 func (g *guiState) Server(ctx context.Context) setupui.ServerState {
 	out := setupui.ServerState{Enrolled: libraryEnrolled(g.dataDir)}
-	if st, err := serviceStatus(ctx, g.serviceName); err == nil {
-		out.ServiceInstalled, out.ServiceManager = st.Installed, st.Manager
+	if svcMgr, mgrErr := newServiceManager(); mgrErr == nil {
+		name := g.serviceName
+		if name == "" {
+			name = svcMgr.DefaultName()
+		}
+		if st, err := callWithTimeout(ctx, doctorCheckTimeout, func(cctx context.Context) (service.Status, error) {
+			return svcMgr.Status(cctx, name)
+		}); err == nil {
+			out.ServiceInstalled, out.ServiceManager = st.Installed, st.Manager
+		}
 	}
 	live := runstate.Observe(g.dataDir)
 	out.Running, out.State, out.Error, out.URL = live.Running, string(live.State), live.Error, live.URL
+	out.LastScanError = live.LastScanError
+	out.LoadedFolders = live.LoadedFolders
+	if live.Running {
+		out.Scanning = live.Scanning
+	}
 	if live.Running && live.State == runstate.StateServing {
 		n := live.IndexedAssets
 		out.Indexed = &n
+		if live.LoadedFolders != nil {
+			if cfg, err := config.Load(g.dataDir); err == nil {
+				missing, extra := diffLoadedFolders(live.LoadedFolders, cfg.Folders)
+				out.FolderMismatch = len(missing) > 0 || len(extra) > 0
+			}
+		}
 	}
 	if live.HTTPS != nil {
 		out.HTTPS = &setupui.Check{OK: live.HTTPS.OK, Detail: live.HTTPS.Detail}
@@ -1170,12 +1335,8 @@ func cmdGUI(args []string) int {
 	}
 
 	indexed := 0
-	idxPath := filepath.Join(cfg.DataDir, "index.db")
-	if _, statErr := os.Stat(idxPath); statErr == nil {
-		if idx, oerr := index.Open(idxPath, cfg.SidecarDir, cfg.Folders, sidecar.NewStore()); oerr == nil {
-			indexed, _ = idx.Count(context.Background(), index.Filter{})
-			_ = idx.Close()
-		}
+	if cnt, rerr := readIndexCountBounded(context.Background(), cfg.DataDir, doctorCheckTimeout); rerr == nil {
+		indexed = cnt
 	}
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {

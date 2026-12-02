@@ -804,7 +804,10 @@ func downscaleRasterFile(filePath string, maxDim int) ([]byte, error) {
 	}
 	defer func() { _ = f.Close() }()
 
-	cfg, format, err := image.DecodeConfig(bufio.NewReaderSize(f, 64*1024))
+	cfg, format, err := image.DecodeConfig(&filePeekReader{
+		Reader:   bufio.NewReaderSize(f, 64*1024),
+		ReaderAt: f,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -928,14 +931,42 @@ func encodeBoundedJPEG(src image.Image, maxDim int) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// ProbeImageHeader reads dimensions and UltraHDR gain-map markers from the
-// header of a media file without decoding full pixel buffers.
-func ProbeImageHeader(filePath string) (width, height int, hasGainMap bool) {
-	f, err := os.Open(filePath)
-	if err != nil {
-		return 0, 0, false
+// filePeekReader exposes both bufio.Reader's Peek/Read/ReadByte and io.ReaderAt
+// so image.DecodeConfig passes it directly to decoders like x/image/tiff
+// without wrapping it in a buffering ReaderAt fallback.
+type filePeekReader struct {
+	*bufio.Reader
+	io.ReaderAt
+}
+
+type prefixFileReader struct {
+	*bufio.Reader
+	prefix []byte
+	ra     io.ReaderAt
+}
+
+func (r *prefixFileReader) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, errors.New("negative ReadAt offset")
 	}
-	defer func() { _ = f.Close() }()
+	total := 0
+	if off < int64(len(r.prefix)) {
+		copied := copy(p, r.prefix[off:])
+		total += copied
+		if copied == len(p) {
+			return total, nil
+		}
+		off += int64(copied)
+		p = p[copied:]
+	}
+	if r.ra == nil {
+		return total, io.EOF
+	}
+	n, err := r.ra.ReadAt(p, off)
+	return total + n, err
+}
+
+func decodeConfigWithPrefix(prefix []byte, tail io.Reader, ra io.ReaderAt) (width, height int) {
 	// The library scan probes every file on the caller's goroutine. A decoder
 	// panic on one malformed file must not take the whole server down (and
 	// keep taking it down on every restart): report unknown dimensions.
@@ -944,21 +975,70 @@ func ProbeImageHeader(filePath string) (width, height int, hasGainMap bool) {
 			width, height = 0, 0
 		}
 	}()
+	var seq io.Reader = bytes.NewReader(prefix)
+	if tail != nil {
+		seq = io.MultiReader(seq, tail)
+	}
+	pr := &prefixFileReader{
+		Reader: bufio.NewReaderSize(seq, 64*1024),
+		prefix: prefix,
+		ra:     ra,
+	}
+	if cfg, _, err := image.DecodeConfig(pr); err == nil {
+		return cfg.Width, cfg.Height
+	}
+	return 0, 0
+}
+
+// AssetProbe holds header metadata gathered in a single open during scanning.
+type AssetProbe struct {
+	Width        int
+	Height       int
+	HasGainMap   bool
+	EXIF         EXIFMeta
+	SourcePrefix []byte
+}
+
+// ProbeAsset opens filePath once and extracts dimensions, UltraHDR gain-map
+// detection, lightweight EXIF metadata, and the leading 4 KiB source prefix.
+func ProbeAsset(filePath string) AssetProbe {
+	out := AssetProbe{EXIF: EXIFMeta{Orientation: 1}}
+	f, err := os.Open(filePath)
+	if err != nil {
+		return out
+	}
+	defer func() { _ = f.Close() }()
+
+	buf := make([]byte, maxEXIFHeaderReadBytes)
+	n, _ := io.ReadFull(f, buf)
+	hdr := buf[:n]
+
+	if n > 0 {
+		out.SourcePrefix = hdr[:min(n, 4096)]
+		out.HasGainMap = HasUltraHDRGainMap(hdr[:min(n, 64*1024)])
+	}
+	out.EXIF = probeEXIFFromHeader(hdr, f)
+	out.Width, out.Height = decodeConfigWithPrefix(hdr, f, f)
+	return out
+}
+
+// ProbeImageHeader reads dimensions and UltraHDR gain-map markers from the
+// header of a media file without decoding full pixel buffers.
+func ProbeImageHeader(filePath string) (width, height int, hasGainMap bool) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return 0, 0, false
+	}
+	defer func() { _ = f.Close() }()
 
 	// Read initial 64 KiB for UltraHDR XMP/ISO 21496-1 markers.
 	hdr := make([]byte, 64*1024)
-	n, _ := f.Read(hdr)
+	n, _ := io.ReadFull(f, hdr)
+	slice := hdr[:n]
 	if n > 0 {
-		slice := hdr[:n]
 		hasGainMap = HasUltraHDRGainMap(slice)
 	}
-
-	if _, err := f.Seek(0, io.SeekStart); err == nil {
-		if cfg, _, err := image.DecodeConfig(f); err == nil {
-			width = cfg.Width
-			height = cfg.Height
-		}
-	}
+	width, height = decodeConfigWithPrefix(slice, f, f)
 	return width, height, hasGainMap
 }
 

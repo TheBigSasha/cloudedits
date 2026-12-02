@@ -3,10 +3,20 @@ package service
 import (
 	"context"
 	"encoding/xml"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 	"unicode/utf16"
+
+	"github.com/thebigsasha/cloudedits/internal/runstate"
+)
+
+const (
+	defaultSchtasksStopGrace = 6 * time.Second
+	defaultSchtasksKillWait  = 4 * time.Second
+	defaultSchtasksPollEvery = 100 * time.Millisecond
 )
 
 // Windows uses a Task Scheduler task rather than a Windows service: creating
@@ -14,8 +24,14 @@ import (
 // that runs as themselves at their own logon, with their own (least)
 // privileges and access to their own folders and network drives.
 type schtasks struct {
-	run    Runner
-	tmpDir string
+	run       Runner
+	tmpDir    string
+	isHeld    func(dataDir string) bool
+	ownerPID  func(dataDir string) int
+	killPID   func(pid int) error
+	graceWait time.Duration
+	killWait  time.Duration
+	pollEvery time.Duration
 }
 
 func (s *schtasks) DefaultName() string { return DefaultTaskName }
@@ -146,8 +162,15 @@ func (s *schtasks) Install(ctx context.Context, spec Spec) (Status, error) {
 	if err := f.Close(); err != nil {
 		return Status{}, err
 	}
-	// Stop a running copy first so a reinstall starts the new definition.
+	// Stop a running copy first and wait for it to release the data-dir lock
+	// so MultipleInstancesPolicy=IgnoreNew or ErrLocked cannot leave an old
+	// instance running with stale config.
+	dataDir := specDataDir(spec)
+	trackedPID := s.trackedOwnerPID(dataDir)
 	_, _, _ = s.run(ctx, "schtasks", "/End", "/TN", spec.Name)
+	if err := s.waitForStop(ctx, dataDir, trackedPID); err != nil {
+		return Status{}, err
+	}
 	out, code, err := s.run(ctx, "schtasks", "/Create", "/TN", spec.Name, "/XML", path, "/F")
 	if err != nil || code != 0 {
 		return Status{}, commandError("schtasks /Create", out, code, err)
@@ -157,6 +180,108 @@ func (s *schtasks) Install(ctx context.Context, spec Spec) (Status, error) {
 		return Status{}, commandError("schtasks /Run", out, code, err)
 	}
 	return s.Status(ctx, spec.Name)
+}
+
+func (s *schtasks) lockHeld(dataDir string) bool {
+	if dataDir == "" {
+		return false
+	}
+	if s.isHeld != nil {
+		return s.isHeld(dataDir)
+	}
+	return runstate.Held(dataDir)
+}
+
+func (s *schtasks) trackedOwnerPID(dataDir string) int {
+	if dataDir == "" {
+		return 0
+	}
+	if s.ownerPID != nil {
+		return s.ownerPID(dataDir)
+	}
+	if st, ok := runstate.ReadStatus(dataDir); ok && st.PID > 0 {
+		return st.PID
+	}
+	return 0
+}
+
+func (s *schtasks) terminate(pid int) error {
+	if s.killPID != nil {
+		return s.killPID(pid)
+	}
+	p, err := os.FindProcess(pid)
+	if err != nil {
+		return err
+	}
+	return p.Kill()
+}
+
+func (s *schtasks) waitUntilReleased(ctx context.Context, dataDir string, timeout time.Duration) bool {
+	if !s.lockHeld(dataDir) {
+		return true
+	}
+	poll := s.pollEvery
+	if poll <= 0 {
+		poll = defaultSchtasksPollEvery
+	}
+	deadline := time.Now().Add(timeout)
+	ticker := time.NewTicker(poll)
+	defer ticker.Stop()
+	for {
+		if !s.lockHeld(dataDir) {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return !s.lockHeld(dataDir)
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-ticker.C:
+		}
+	}
+}
+
+func (s *schtasks) waitForStop(ctx context.Context, dataDir string, trackedPID int) error {
+	if dataDir == "" || !s.lockHeld(dataDir) {
+		return nil
+	}
+	grace := s.graceWait
+	if grace <= 0 {
+		grace = defaultSchtasksStopGrace
+	}
+	if s.waitUntilReleased(ctx, dataDir, grace) {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if pid := s.trackedOwnerPID(dataDir); pid > 0 {
+		trackedPID = pid
+	}
+	if trackedPID > 0 && trackedPID != os.Getpid() {
+		if err := s.terminate(trackedPID); err != nil {
+			// Check once more in case the process exited right as we tried to kill it.
+			if !s.lockHeld(dataDir) {
+				return nil
+			}
+			return fmt.Errorf("stop previous cloudedits server (pid %d): %w", trackedPID, err)
+		}
+		killWait := s.killWait
+		if killWait <= 0 {
+			killWait = defaultSchtasksKillWait
+		}
+		if s.waitUntilReleased(ctx, dataDir, killWait) {
+			return nil
+		}
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if trackedPID > 0 {
+		return fmt.Errorf("previous cloudedits server (pid %d) did not stop before restart", trackedPID)
+	}
+	return fmt.Errorf("previous cloudedits server did not release %s before restart", dataDir)
 }
 
 func (s *schtasks) Uninstall(ctx context.Context, name string) (Status, error) {

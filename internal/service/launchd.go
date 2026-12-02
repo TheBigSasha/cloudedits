@@ -9,6 +9,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
+
+	"github.com/thebigsasha/cloudedits/internal/runstate"
 )
 
 type launchd struct {
@@ -84,6 +87,16 @@ func (l *launchd) Install(ctx context.Context, spec Spec) (Status, error) {
 	// Unload any previous definition so the new one takes effect; "not
 	// loaded" is the expected answer on a first install.
 	_, _, _ = l.run(ctx, "launchctl", "bootout", l.target(spec.Name))
+	if dataDir := specDataDir(spec); dataDir != "" && runstate.Held(dataDir) {
+		deadline := time.Now().Add(6 * time.Second)
+		for runstate.Held(dataDir) && time.Now().Before(deadline) {
+			select {
+			case <-ctx.Done():
+				return Status{}, ctx.Err()
+			case <-time.After(50 * time.Millisecond):
+			}
+		}
+	}
 	out, code, err := l.run(ctx, "launchctl", "bootstrap", l.domain(), path)
 	if err != nil || code != 0 {
 		return Status{}, commandError("launchctl bootstrap", out, code, err)

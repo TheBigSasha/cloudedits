@@ -6,7 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 	"unicode/utf16"
 )
 
@@ -289,6 +291,115 @@ func TestSchtasksInstallUninstall(t *testing.T) {
 	if count(f.calls, "schtasks /Delete /TN cloudedits /F") != 0 {
 		t.Fatalf("an unregistered task must not be deleted: %q", f.calls)
 	}
+}
+
+func TestSchtasksInstallWaitsForStopAndKillsStubbornOwner(t *testing.T) {
+	t.Run("waits until lock releases after schtasks /End before Create and Run", func(t *testing.T) {
+		var heldChecks atomic.Int32
+		var heldAfterEnd atomic.Bool
+		heldAfterEnd.Store(true)
+
+		f := &fakeRunner{}
+		f.answer("schtasks /Query", "<Task><Settings><Enabled>true</Enabled></Settings></Task>", 0)
+		m, _ := newFor("windows", "C:/Users/u", "", -1, f.run)
+		st := m.(*schtasks)
+		st.tmpDir = t.TempDir()
+		st.graceWait = 300 * time.Millisecond
+		st.killWait = 150 * time.Millisecond
+		st.pollEvery = 10 * time.Millisecond
+		st.ownerPID = func(string) int { return 17800 }
+		st.isHeld = func(string) bool {
+			n := heldChecks.Add(1)
+			if n >= 4 {
+				heldAfterEnd.Store(false)
+			}
+			return heldAfterEnd.Load()
+		}
+		var killed atomic.Int32
+		st.killPID = func(int) error {
+			killed.Add(1)
+			return nil
+		}
+
+		dataDir := t.TempDir()
+		spec := Spec{
+			Name:       "cloudedits",
+			Executable: filepath.Join(t.TempDir(), "cloudedits.exe"),
+			Args:       []string{"serve", "--tsnet", "--data-dir", dataDir},
+		}
+		res, err := st.Install(context.Background(), spec)
+		if err != nil || !res.Installed {
+			t.Fatalf("Install failed: res=%+v err=%v", res, err)
+		}
+		if killed.Load() != 0 {
+			t.Fatalf("expected graceful exit without killPID, got %d kills", killed.Load())
+		}
+		if heldChecks.Load() < 4 {
+			t.Fatalf("expected Install to poll lock release, got %d checks", heldChecks.Load())
+		}
+	})
+
+	t.Run("terminates tracked PID when schtasks /End leaves process alive", func(t *testing.T) {
+		var held atomic.Bool
+		held.Store(true)
+		var killedPID atomic.Int32
+
+		f := &fakeRunner{}
+		f.answer("schtasks /Query", "<Task><Settings><Enabled>true</Enabled></Settings></Task>", 0)
+		m, _ := newFor("windows", "C:/Users/u", "", -1, f.run)
+		st := m.(*schtasks)
+		st.tmpDir = t.TempDir()
+		st.graceWait = 40 * time.Millisecond
+		st.killWait = 200 * time.Millisecond
+		st.pollEvery = 10 * time.Millisecond
+		st.ownerPID = func(string) int { return 17800 }
+		st.isHeld = func(string) bool { return held.Load() }
+		st.killPID = func(pid int) error {
+			killedPID.Store(int32(pid))
+			held.Store(false)
+			return nil
+		}
+
+		spec := Spec{
+			Name:       "cloudedits",
+			Executable: filepath.Join(t.TempDir(), "cloudedits.exe"),
+			Args:       []string{"serve", "--tsnet", "--data-dir", t.TempDir()},
+		}
+		if _, err := st.Install(context.Background(), spec); err != nil {
+			t.Fatalf("Install after fallback kill failed: %v", err)
+		}
+		if killedPID.Load() != 17800 {
+			t.Fatalf("killed PID = %d, want 17800", killedPID.Load())
+		}
+	})
+
+	t.Run("fails clearly when stale owner refuses to exit", func(t *testing.T) {
+		f := &fakeRunner{}
+		m, _ := newFor("windows", "C:/Users/u", "", -1, f.run)
+		st := m.(*schtasks)
+		st.tmpDir = t.TempDir()
+		st.graceWait = 30 * time.Millisecond
+		st.killWait = 30 * time.Millisecond
+		st.pollEvery = 10 * time.Millisecond
+		st.ownerPID = func(string) int { return 17800 }
+		st.isHeld = func(string) bool { return true }
+		st.killPID = func(int) error { return nil }
+
+		spec := Spec{
+			Name:       "cloudedits",
+			Executable: filepath.Join(t.TempDir(), "cloudedits.exe"),
+			Args:       []string{"serve", "--tsnet", "--data-dir", t.TempDir()},
+		}
+		_, err := st.Install(context.Background(), spec)
+		if err == nil || !strings.Contains(err.Error(), "17800") {
+			t.Fatalf("expected clear error naming pid 17800, got %v", err)
+		}
+		for _, c := range f.calls {
+			if strings.HasPrefix(c, "schtasks /Create") || strings.HasPrefix(c, "schtasks /Run") {
+				t.Fatalf("Create/Run must not run while old server holds lock: %q", f.calls)
+			}
+		}
+	})
 }
 
 func TestResolveExecutable(t *testing.T) {
