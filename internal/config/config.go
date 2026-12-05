@@ -33,6 +33,10 @@ type Config struct {
 	SidecarDir  string `json:"sidecarDir,omitempty"`
 	AuthMode    string `json:"authMode"` // "tailnet" | "token" | "loopback"
 	BearerToken string `json:"bearerToken,omitempty"`
+	// PinHash stores a salted PBKDF2-HMAC-SHA256 digest of an optional 4-6
+	// digit library PIN required on POST /auth/session before clients can open
+	// the library. Never stores the plaintext PIN.
+	PinHash     string `json:"pinHash,omitempty"`
 	ListenAddr  string `json:"listenAddr,omitempty"`
 	// PublicURL and TailscaleIP are the tailnet address of the enrolled node,
 	// recorded when it last came up so commands that do not start the node

@@ -43,7 +43,8 @@ const (
 	// client may attach. A header missing here fails the CORS preflight, so
 	// the request never reaches its handler.
 	corsAllowHeaders = "Authorization, Content-Type, Range, If-Range, If-None-Match, Idempotency-Key, " +
-		"X-HDRT-Profile, X-HDRToys-Client, X-HDRToys-Image-Id, X-HDRToys-Render-Id, " +
+		"X-HDRT-Profile, X-HDRT-Source-Revision, X-HDRT-Edit-Revision, X-HDRT-Pin, " +
+		"X-HDRToys-Client, X-HDRToys-Image-Id, X-HDRToys-Render-Id, " +
 		"X-HDRToys-Variant-Id, X-HDRToys-Channel, X-HDRToys-Filename, X-HDRToys-Schema-Version"
 )
 
@@ -75,6 +76,7 @@ type Server struct {
 	auth          auth.Authenticator
 	authz         auth.Authorizer
 	sessions      *auth.SessionManager
+	pinLimiter    *auth.PinRateLimiter
 	clock         *hlc.Clock
 	v1Clock       *hlc.Clock
 	v1Seed        sync.Once
@@ -136,10 +138,11 @@ func New(opts Options) (*Server, error) {
 		idx:       opts.Index,
 		thumbs:    opts.Thumbs,
 		handoffs:  opts.Handoffs,
-		auth:      opts.Auth,
-		authz:     opts.Authorizer,
-		sessions:  opts.Sessions,
-		clock:     opts.Clock,
+		auth:       opts.Auth,
+		authz:      opts.Authorizer,
+		sessions:   opts.Sessions,
+		pinLimiter: auth.NewPinRateLimiter(),
+		clock:      opts.Clock,
 		v1Clock:   hlc.NewClock("v1", func() time.Time { return time.UnixMilli(1) }),
 		streamSem: make(chan struct{}, maxConcurrentStreams),
 	}
@@ -469,6 +472,15 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 		lib["scratch"] = s.opts.ScratchName
 	}
 
+	pinRequired := false
+	if pa, ok := s.auth.(auth.PinAuthenticator); ok && pa.HasPIN() {
+		pinRequired = true
+	}
+	authMethods := []string{}
+	if pinRequired {
+		authMethods = append(authMethods, "pin")
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version": 1,
 		"protocol": map[string]any{
@@ -479,6 +491,10 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 		"profiles":    []string{remoteLibraryProfile},
 		"caps":        caps,
 		"permissions": perms,
+		"auth": map[string]any{
+			"methods":     authMethods,
+			"pinRequired": pinRequired,
+		},
 		"limits": map[string]any{
 			"maxOpsBatch":           maxOpsBatch,
 			"maxOpsBodyBytes":       maxOpsBodyBytes,
@@ -493,10 +509,65 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
-	p, err := s.auth.Authenticate(r)
-	if err != nil {
-		writeError(w, http.StatusUnauthorized, "unauthorized")
-		return
+	var (
+		p   *auth.Principal
+		err error
+	)
+	if pa, ok := s.auth.(auth.PinAuthenticator); ok && pa.HasPIN() {
+		p, err = pa.AuthenticateBase(r)
+		if err != nil {
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		// Extract PIN from optional JSON body or X-HDRT-Pin header.
+		pin := strings.TrimSpace(r.Header.Get("X-HDRT-Pin"))
+		if pin == "" && r.Body != nil {
+			var body struct {
+				PIN string `json:"pin"`
+			}
+			dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+			if derr := dec.Decode(&body); derr == nil {
+				pin = strings.TrimSpace(body.PIN)
+			}
+		}
+		if pin == "" {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{
+				"error":      "pin_required",
+				"message":    "Library PIN required",
+				"authMethod": "pin",
+			})
+			return
+		}
+		if allowed, retryAfter := s.pinLimiter.Allow(r.RemoteAddr); !allowed {
+			sec := int(retryAfter.Seconds())
+			if sec < 1 {
+				sec = 1
+			}
+			w.Header().Set("Retry-After", strconv.Itoa(sec))
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{
+				"error":         "too_many_attempts",
+				"message":       fmt.Sprintf("Too many incorrect PIN attempts. Try again in %ds.", sec),
+				"authMethod":    "pin",
+				"retryAfterSec": sec,
+			})
+			return
+		}
+		if !auth.VerifyPIN(pin, pa.PinHashValue()) {
+			s.pinLimiter.RecordFailure(r.RemoteAddr)
+			writeJSON(w, http.StatusUnauthorized, map[string]any{
+				"error":      "invalid_pin",
+				"message":    "Incorrect library PIN",
+				"authMethod": "pin",
+			})
+			return
+		}
+		s.pinLimiter.Reset(r.RemoteAddr)
+	} else {
+		p, err = s.auth.Authenticate(r)
+		if err != nil {
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
 	}
 	token, exp := s.sessions.Issue(p)
 	perms := make([]string, 0, len(p.Scopes))

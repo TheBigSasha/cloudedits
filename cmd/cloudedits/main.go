@@ -92,6 +92,8 @@ func run(args []string) int {
 		return cmdDoctor(rest)
 	case "folders":
 		return cmdFolders(rest)
+	case "pin":
+		return cmdPIN(rest)
 	case "qr":
 		return cmdQR(rest)
 	case "docker-init":
@@ -125,6 +127,7 @@ Commands:
   status       Show library config, folders, and index summary (--json)
   doctor       Check folders, sidecars, index, tailnet, server, MagicDNS, HTTPS (exit 0/3/4, --json)
   folders      Manage configured photo folders: list | add <dir> | remove <dir|id>
+  pin          Set, clear, or check the optional 4-6 digit library PIN: set <pin> | clear | status
   qr           Print terminal UTF-8 QR code for library or asset (--asset <id>)
   docker-init  Generate docker-compose.yml and .env.example for NAS/Docker
   gui          Launch loopback browser setup wizard (--no-browser supported)
@@ -152,6 +155,57 @@ func cmdVersion(args []string) int {
 	return exitOK
 }
 
+func cmdPIN(args []string) int {
+	fs := flag.NewFlagSet("pin", flag.ContinueOnError)
+	dataDir := fs.String("data-dir", config.DefaultDataDir(), "config/index directory")
+	jsonOut := fs.Bool("json", false, "emit machine-readable JSON")
+	if err := fs.Parse(args); err != nil {
+		return exitUsage
+	}
+	sub := fs.Args()
+	action := "status"
+	if len(sub) > 0 {
+		action = strings.ToLower(strings.TrimSpace(sub[0]))
+	}
+	cfg, err := config.Load(*dataDir)
+	if err != nil {
+		return failOut(*jsonOut, exitStorage, "load config failed", err)
+	}
+	switch action {
+	case "status":
+		enabled := strings.TrimSpace(cfg.PinHash) != ""
+		msg := "Library PIN is not set."
+		if enabled {
+			msg = "Library PIN is enabled."
+		}
+		emitOutput(*jsonOut, map[string]any{"ok": true, "pinEnabled": enabled}, msg)
+		return exitOK
+	case "set":
+		if len(sub) < 2 {
+			return failOut(*jsonOut, exitUsage, "usage: cloudedits pin set <4-6 digits>", nil)
+		}
+		hash, err := auth.HashPIN(strings.TrimSpace(sub[1]))
+		if err != nil {
+			return failOut(*jsonOut, exitUsage, "invalid PIN", err)
+		}
+		cfg.PinHash = hash
+		if err := config.Save(cfg); err != nil {
+			return failOut(*jsonOut, exitStorage, "save config failed", err)
+		}
+		emitOutput(*jsonOut, map[string]any{"ok": true, "pinEnabled": true}, "Library PIN set. Restart the server if running to apply immediately.")
+		return exitOK
+	case "clear", "remove", "off":
+		cfg.PinHash = ""
+		if err := config.Save(cfg); err != nil {
+			return failOut(*jsonOut, exitStorage, "save config failed", err)
+		}
+		emitOutput(*jsonOut, map[string]any{"ok": true, "pinEnabled": false}, "Library PIN cleared.")
+		return exitOK
+	default:
+		return failOut(*jsonOut, exitUsage, "usage: cloudedits pin [set <4-6 digits> | clear | status]", nil)
+	}
+}
+
 func cmdSetup(args []string) int {
 	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
 	var folders stringSliceFlag
@@ -162,6 +216,8 @@ func cmdSetup(args []string) int {
 	sidecarDir := fs.String("sidecar-dir", "", "optional external sidecar directory for :ro mounts")
 	authKeyStdin := fs.Bool("tailscale-auth-key-stdin", false, "read one-time Tailscale auth key from stdin")
 	ownerUserID := fs.Int64("owner-user-id", 0, "pin the Tailscale numeric UserID authorized as owner (required for tagged auth keys; also CLOUDEDITS_OWNER_USER_ID)")
+	pin := fs.String("pin", "", "optional 4-6 digit library PIN required to unlock and connect")
+	clearPin := fs.Bool("clear-pin", false, "remove any configured library PIN")
 	installSvc := fs.Bool("install-service", false, "install and start a per-user service (launchd, systemd --user or a Task Scheduler logon task) that runs serve with this config")
 	jsonOut := fs.Bool("json", false, "emit machine-readable JSON")
 	if err := fs.Parse(args); err != nil {
@@ -186,6 +242,16 @@ func cmdSetup(args []string) int {
 	}
 	if *ownerUserID > 0 {
 		cfg.OwnerUserID = *ownerUserID
+	}
+	if *clearPin {
+		cfg.PinHash = ""
+	}
+	if strings.TrimSpace(*pin) != "" {
+		hash, err := auth.HashPIN(strings.TrimSpace(*pin))
+		if err != nil {
+			return failOut(*jsonOut, exitUsage, "invalid --pin", err)
+		}
+		cfg.PinHash = hash
 	}
 	for _, f := range folders {
 		if _, err := cfg.AddFolder(f, ""); err != nil {
@@ -215,6 +281,7 @@ func cmdSetup(args []string) int {
 		"dataDir":     cfg.DataDir,
 		"sidecarDir":  cfg.SidecarDir,
 		"folders":     cfg.Folders,
+		"pinEnabled":  strings.TrimSpace(cfg.PinHash) != "",
 	}
 	code := exitOK
 	var human []string
@@ -421,6 +488,7 @@ func cmdServe(args []string) int {
 		StaticToken:   staticToken,
 		RequireToken:  mustUseToken,
 		AllowLoopback: !*useTsnet,
+		PinHash:       cfg.PinHash,
 	}
 
 	var (

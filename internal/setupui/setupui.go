@@ -222,6 +222,7 @@ func newMux(sp StateProvider) *http.ServeMux {
 			"publicUrl":    pubURL,
 			"indexedCount": indexed,
 			"qrSvg":        qrSVG,
+			"pinEnabled":   strings.TrimSpace(cfg.PinHash) != "",
 			"server":       srv,
 			"connect":      job.snapshot(),
 		})
@@ -394,6 +395,37 @@ func newMux(sp StateProvider) *http.ServeMux {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"hostname":    cfg.Hostname,
 			"libraryName": cfg.LibraryName,
+		})
+	})
+
+	mux.HandleFunc("POST /api/pin", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			PIN string `json:"pin"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			return
+		}
+		pin := strings.TrimSpace(req.PIN)
+		cfg := sp.GetConfig()
+		if pin == "" {
+			cfg.PinHash = ""
+		} else {
+			hash, err := auth.HashPIN(pin)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+			cfg.PinHash = hash
+		}
+		if err := sp.SaveConfig(cfg); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		sp.ConfigChanged(r.Context())
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":         true,
+			"pinEnabled": cfg.PinHash != "",
 		})
 	})
 

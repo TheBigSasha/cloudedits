@@ -260,14 +260,102 @@ func (sm *SessionManager) Validate(token string) (*Principal, bool) {
 	return rec.principal, true
 }
 
+// RevokeAll invalidates every issued session token (e.g. when the library PIN
+// is set, changed, or cleared).
+func (sm *SessionManager) RevokeAll() {
+	if sm == nil {
+		return
+	}
+	sm.mu.Lock()
+	clear(sm.sessions)
+	sm.mu.Unlock()
+}
+
+// PinAuthenticator is an optional interface implemented by authenticators that
+// support an interactive PIN gate for POST /auth/session.
+type PinAuthenticator interface {
+	HasPIN() bool
+	PinHashValue() string
+	AuthenticateBase(r *http.Request) (*Principal, error)
+}
+
 // CompositeAuthenticator combines session tokens, static bearer tokens,
-// Tailnet WhoIs identity, and optional loopback access.
+// optional library PIN gating, Tailnet WhoIs identity, and optional loopback access.
 type CompositeAuthenticator struct {
 	Sessions      *SessionManager
 	StaticToken   string
 	RequireToken  bool
 	AllowLoopback bool
 	WhoIs         WhoIsFunc
+
+	pinMu   sync.RWMutex
+	PinHash string
+}
+
+// HasPIN reports whether a library PIN is currently configured.
+func (a *CompositeAuthenticator) HasPIN() bool {
+	return a.PinHashValue() != ""
+}
+
+// PinHashValue returns the active salted PIN hash (or empty if disabled).
+func (a *CompositeAuthenticator) PinHashValue() string {
+	if a == nil {
+		return ""
+	}
+	a.pinMu.RLock()
+	h := strings.TrimSpace(a.PinHash)
+	a.pinMu.RUnlock()
+	return h
+}
+
+// SetPinHash updates the active PIN hash and revokes existing session tokens.
+func (a *CompositeAuthenticator) SetPinHash(hash string) {
+	if a == nil {
+		return
+	}
+	a.pinMu.Lock()
+	a.PinHash = strings.TrimSpace(hash)
+	a.pinMu.Unlock()
+	a.Sessions.RevokeAll()
+}
+
+// AuthenticateBase resolves the caller's underlying identity (Bearer token,
+// Tailnet WhoIs, or trusted loopback) without enforcing the PIN gate. It is
+// used by POST /auth/session to verify network/peer authority before checking
+// the library PIN.
+func (a *CompositeAuthenticator) AuthenticateBase(r *http.Request) (*Principal, error) {
+	// 1. Bearer header: check issued session tokens, then static token.
+	if tok := ExtractBearer(r); tok != "" {
+		if a.Sessions != nil {
+			if p, ok := a.Sessions.Validate(tok); ok {
+				return p, nil
+			}
+		}
+		if a.StaticToken != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(a.StaticToken)) == 1 {
+			return OwnerPrincipal("token:default"), nil
+		}
+	}
+
+	if a.RequireToken {
+		return nil, ErrUnauthorized
+	}
+
+	// 2. Verified Tailscale WhoIs identity.
+	if a.WhoIs != nil {
+		login, isOwner, err := a.WhoIs(r.Context(), r.RemoteAddr)
+		if err == nil && login != "" && isOwner {
+			return OwnerPrincipal("tailnet:" + login), nil
+		}
+	}
+
+	// 3. Explicit loopback mode (local dev / CLI / single-host setup). Ambient
+	// trust is granted only to direct loopback connections addressed to a
+	// loopback Host, never to DNS-rebound or reverse-proxied requests.
+	if a.AllowLoopback && IsTrustedLoopbackRequest(r) {
+		return OwnerPrincipal("loopback:local"), nil
+	}
+
+	return nil, ErrUnauthorized
 }
 
 // Authenticate resolves the caller Principal or returns ErrUnauthorized.
@@ -284,13 +372,11 @@ func (a *CompositeAuthenticator) Authenticate(r *http.Request) (*Principal, erro
 		}
 	}
 
-	// A token that is not recognised (expired, or issued before a restart:
-	// sessions live only in memory) authenticates nothing, but it does not
-	// disqualify the caller either. The identity checks below depend only on
-	// the connection, so a caller could reach them anyway by omitting the stale
-	// token; falling through lets an open tab keep working across a server
-	// restart. In token mode nothing below applies and the request is refused.
-	if a.RequireToken {
+	// When token mode or a library PIN is enabled, ambient network trust
+	// (Tailnet WhoIs / loopback) is not sufficient on its own: callers must
+	// first unlock via POST /auth/session (providing the PIN) to obtain a
+	// short-lived session bearer token.
+	if a.RequireToken || a.HasPIN() {
 		return nil, ErrUnauthorized
 	}
 
