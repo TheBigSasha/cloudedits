@@ -37,6 +37,7 @@ import (
 	"github.com/thebigsasha/cloudedits/internal/sidecar"
 	"github.com/thebigsasha/cloudedits/internal/thumb"
 	"github.com/thebigsasha/cloudedits/internal/tsnetnode"
+	"golang.org/x/term"
 )
 
 const (
@@ -127,7 +128,7 @@ Commands:
   status       Show library config, folders, and index summary (--json)
   doctor       Check folders, sidecars, index, tailnet, server, MagicDNS, HTTPS (exit 0/3/4, --json)
   folders      Manage configured photo folders: list | add <dir> | remove <dir|id>
-  pin          Set, clear, or check the optional 4-6 digit library PIN: set <pin> | clear | status
+  pin          Set, clear, or check the optional 4-6 digit library PIN: set (reads stdin) | clear | status
   qr           Print terminal UTF-8 QR code for library or asset (--asset <id>)
   docker-init  Generate docker-compose.yml and .env.example for NAS/Docker
   gui          Launch loopback browser setup wizard (--no-browser supported)
@@ -159,51 +160,95 @@ func cmdPIN(args []string) int {
 	fs := flag.NewFlagSet("pin", flag.ContinueOnError)
 	dataDir := fs.String("data-dir", config.DefaultDataDir(), "config/index directory")
 	jsonOut := fs.Bool("json", false, "emit machine-readable JSON")
+	// Accept flags before or after the subcommand ("pin set --json").
+	var action string
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		action, args = args[0], args[1:]
+	}
 	if err := fs.Parse(args); err != nil {
 		return exitUsage
 	}
-	sub := fs.Args()
-	action := "status"
-	if len(sub) > 0 {
-		action = strings.ToLower(strings.TrimSpace(sub[0]))
+	rest := fs.Args()
+	if action == "" && len(rest) > 0 {
+		action, rest = rest[0], rest[1:]
 	}
+	action = strings.ToLower(strings.TrimSpace(action))
+	if action == "" {
+		action = "status"
+	}
+	const usage = "usage: cloudedits pin [set | clear | status] (set reads the PIN from stdin)"
 	cfg, err := config.Load(*dataDir)
 	if err != nil {
 		return failOut(*jsonOut, exitStorage, "load config failed", err)
 	}
 	switch action {
 	case "status":
-		enabled := strings.TrimSpace(cfg.PinHash) != ""
 		msg := "Library PIN is not set."
-		if enabled {
+		if cfg.PINEnabled() {
 			msg = "Library PIN is enabled."
 		}
-		emitOutput(*jsonOut, map[string]any{"ok": true, "pinEnabled": enabled}, msg)
+		emitOutput(*jsonOut, map[string]any{"ok": true, "pinEnabled": cfg.PINEnabled()}, msg)
 		return exitOK
 	case "set":
-		if len(sub) < 2 {
-			return failOut(*jsonOut, exitUsage, "usage: cloudedits pin set <4-6 digits>", nil)
+		if len(rest) > 0 {
+			// A PIN on the command line is visible to every local user in
+			// the process list and lands in shell history.
+			return failOut(*jsonOut, exitUsage, "pass the PIN on stdin, not as an argument: "+usage, nil)
 		}
-		hash, err := auth.HashPIN(strings.TrimSpace(sub[1]))
+		pin, err := readPIN(os.Stdin, os.Stderr)
 		if err != nil {
+			return failOut(*jsonOut, exitUsage, "read PIN", err)
+		}
+		if err := cfg.SetPIN(pin); err != nil {
 			return failOut(*jsonOut, exitUsage, "invalid PIN", err)
 		}
-		cfg.PinHash = hash
-		if err := config.Save(cfg); err != nil {
-			return failOut(*jsonOut, exitStorage, "save config failed", err)
+		if !cfg.PINEnabled() {
+			return failOut(*jsonOut, exitUsage, "no PIN on stdin", nil)
 		}
-		emitOutput(*jsonOut, map[string]any{"ok": true, "pinEnabled": true}, "Library PIN set. Restart the server if running to apply immediately.")
-		return exitOK
 	case "clear", "remove", "off":
-		cfg.PinHash = ""
-		if err := config.Save(cfg); err != nil {
-			return failOut(*jsonOut, exitStorage, "save config failed", err)
-		}
-		emitOutput(*jsonOut, map[string]any{"ok": true, "pinEnabled": false}, "Library PIN cleared.")
-		return exitOK
+		_ = cfg.SetPIN("")
 	default:
-		return failOut(*jsonOut, exitUsage, "usage: cloudedits pin [set <4-6 digits> | clear | status]", nil)
+		return failOut(*jsonOut, exitUsage, usage, nil)
 	}
+	if err := config.Save(cfg); err != nil {
+		return failOut(*jsonOut, exitStorage, "save config failed", err)
+	}
+	msg := "Library PIN cleared. A running server applies this within seconds."
+	if cfg.PINEnabled() {
+		msg = "Library PIN set. A running server applies it within seconds and signs out open sessions."
+	}
+	emitOutput(*jsonOut, map[string]any{"ok": true, "pinEnabled": cfg.PINEnabled()}, msg)
+	return exitOK
+}
+
+// readPIN reads one PIN from in: without echo when in is a terminal (asking
+// twice), otherwise the first line.
+func readPIN(in *os.File, prompt io.Writer) (string, error) {
+	if fd := int(in.Fd()); term.IsTerminal(fd) {
+		read := func(label string) (string, error) {
+			_, _ = fmt.Fprint(prompt, label)
+			b, err := term.ReadPassword(fd)
+			_, _ = fmt.Fprintln(prompt)
+			return strings.TrimSpace(string(b)), err
+		}
+		first, err := read("Library PIN (4-6 digits): ")
+		if err != nil {
+			return "", err
+		}
+		second, err := read("Repeat PIN: ")
+		if err != nil {
+			return "", err
+		}
+		if first != second {
+			return "", errors.New("the PINs do not match")
+		}
+		return first, nil
+	}
+	line, err := bufio.NewReader(in).ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", err
+	}
+	return strings.TrimSpace(line), nil
 }
 
 func cmdSetup(args []string) int {
@@ -216,8 +261,6 @@ func cmdSetup(args []string) int {
 	sidecarDir := fs.String("sidecar-dir", "", "optional external sidecar directory for :ro mounts")
 	authKeyStdin := fs.Bool("tailscale-auth-key-stdin", false, "read one-time Tailscale auth key from stdin")
 	ownerUserID := fs.Int64("owner-user-id", 0, "pin the Tailscale numeric UserID authorized as owner (required for tagged auth keys; also CLOUDEDITS_OWNER_USER_ID)")
-	pin := fs.String("pin", "", "optional 4-6 digit library PIN required to unlock and connect")
-	clearPin := fs.Bool("clear-pin", false, "remove any configured library PIN")
 	installSvc := fs.Bool("install-service", false, "install and start a per-user service (launchd, systemd --user or a Task Scheduler logon task) that runs serve with this config")
 	jsonOut := fs.Bool("json", false, "emit machine-readable JSON")
 	if err := fs.Parse(args); err != nil {
@@ -242,16 +285,6 @@ func cmdSetup(args []string) int {
 	}
 	if *ownerUserID > 0 {
 		cfg.OwnerUserID = *ownerUserID
-	}
-	if *clearPin {
-		cfg.PinHash = ""
-	}
-	if strings.TrimSpace(*pin) != "" {
-		hash, err := auth.HashPIN(strings.TrimSpace(*pin))
-		if err != nil {
-			return failOut(*jsonOut, exitUsage, "invalid --pin", err)
-		}
-		cfg.PinHash = hash
 	}
 	for _, f := range folders {
 		if _, err := cfg.AddFolder(f, ""); err != nil {
@@ -281,7 +314,7 @@ func cmdSetup(args []string) int {
 		"dataDir":     cfg.DataDir,
 		"sidecarDir":  cfg.SidecarDir,
 		"folders":     cfg.Folders,
-		"pinEnabled":  strings.TrimSpace(cfg.PinHash) != "",
+		"pinEnabled":  cfg.PINEnabled(),
 	}
 	code := exitOK
 	var human []string
@@ -481,14 +514,15 @@ func cmdServe(args []string) int {
 
 	bindStatusScanObserver(idx, status)
 
-	sessions := auth.NewSessionManager(30 * time.Minute)
 	staticToken, mustUseToken := resolveTokenAuth(cfg, *token, *requireToken)
-	authenticator := &auth.CompositeAuthenticator{
-		Sessions:      sessions,
+	provider, err := auth.NewProvider(cfg.AuthSpec())
+	if err != nil {
+		return fail(exitUsage, "ERROR: access provider: %v", err)
+	}
+	identity := auth.PeerIdentity{
 		StaticToken:   staticToken,
 		RequireToken:  mustUseToken,
 		AllowLoopback: !*useTsnet,
-		PinHash:       cfg.PinHash,
 	}
 
 	var (
@@ -515,7 +549,7 @@ func cmdServe(args []string) int {
 		}
 		tsNode = node
 		defer func() { _ = tsNode.Close() }()
-		authenticator.WhoIs = tsNode.WhoIs
+		identity.WhoIs = tsNode.WhoIs
 		if recErr := recordNodeIdentity(cfg.DataDir, tsNode.FQDN(), tsNode.TailscaleIP()); recErr != nil {
 			fmt.Fprintf(os.Stderr, "warning: could not record node address: %v\n", recErr)
 		}
@@ -553,6 +587,7 @@ func cmdServe(args []string) int {
 		return fail(exitUsage, "ERROR: %v", err)
 	}
 
+	gate := auth.NewGate(identity, auth.NewSessionManager(30*time.Minute), provider)
 	apiSrv, err := api.New(api.Options{
 		LibraryID:      cfg.LibraryID,
 		LibraryName:    cfg.LibraryName,
@@ -562,8 +597,7 @@ func cmdServe(args []string) int {
 		Index:          idx,
 		Thumbs:         thumb.NewService(filepath.Join(cfg.DataDir, "thumbs"), 0),
 		Handoffs:       handoff.NewStore(5 * time.Minute),
-		Auth:           authenticator,
-		Sessions:       sessions,
+		Gate:           gate,
 	})
 	if err != nil {
 		return fail(exitStorage, "init API server: %v", err)
@@ -589,7 +623,7 @@ func cmdServe(args []string) int {
 	reloadWG.Add(1)
 	go func() {
 		defer reloadWG.Done()
-		configReloadLoop(reloadCtx, cfg.DataDir, cliExtra, idx, status, logf)
+		configReloadLoop(reloadCtx, cfg.DataDir, cliExtra, idx, gateReloader(gate, cfg), status, logf)
 	}()
 	defer func() {
 		cancelReload()

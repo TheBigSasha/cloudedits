@@ -27,11 +27,13 @@ type RouteSpec struct {
 //   - Every AuthAuthenticated route MUST declare an explicit Permission.
 //   - AuthDevOnly routes are strictly forbidden unless allowDevOnly is true
 //     (compiled with //go:build dev_apis).
+//   - At most one route, POST auth.SessionExchangePath, is AuthSessionExchange.
 func ValidateRoutes(routes []RouteSpec, allowDevOnly bool) error {
 	if len(routes) == 0 {
 		return errors.New("route table is empty")
 	}
 	seen := make(map[string]bool, len(routes))
+	exchanges := 0
 	for i, r := range routes {
 		if r.Method == "" || r.Pattern == "" || r.Handler == nil {
 			return fmt.Errorf("route[%d] missing method, pattern, or handler", i)
@@ -51,6 +53,11 @@ func ValidateRoutes(routes []RouteSpec, allowDevOnly bool) error {
 			if r.Permission == auth.PermNone {
 				return fmt.Errorf("authenticated route %q omits Permission (fail-closed)", key)
 			}
+		case auth.AuthSessionExchange:
+			exchanges++
+			if r.Method != http.MethodPost || r.Pattern != auth.SessionExchangePath || r.Permission != auth.PermNone {
+				return fmt.Errorf("session exchange route %q must be POST %s without a Permission", key, auth.SessionExchangePath)
+			}
 		case auth.AuthDevOnly:
 			if !allowDevOnly {
 				return fmt.Errorf("dev-only route %q registered outside dev_apis build (fail-closed)", key)
@@ -62,6 +69,9 @@ func ValidateRoutes(routes []RouteSpec, allowDevOnly bool) error {
 		if r.SLOBudgetMs <= 0 {
 			return fmt.Errorf("route %q omits positive SLOBudgetMs", key)
 		}
+	}
+	if exchanges > 1 {
+		return fmt.Errorf("route table has %d session exchange routes, want at most 1", exchanges)
 	}
 	return nil
 }

@@ -63,19 +63,14 @@ func newTestServer(t testing.TB, sidecarDir string) (*Server, string, string) {
 		t.Fatal(err)
 	}
 
-	sessions := auth.NewSessionManager(15 * time.Minute)
 	srv, err := New(Options{
 		LibraryID:   "test-lib",
 		LibraryName: "Test Library",
 		Index:       idx,
 		Thumbs:      thumb.NewService(filepath.Join(dataDir, "thumbs"), 2),
 		Handoffs:    handoff.NewStore(5 * time.Minute),
-		Sessions:    sessions,
-		Auth: &auth.CompositeAuthenticator{
-			Sessions:      sessions,
-			StaticToken:   "tok-123",
-			AllowLoopback: true,
-		},
+		Gate: auth.NewGate(auth.PeerIdentity{StaticToken: "tok-123", AllowLoopback: true},
+			auth.NewSessionManager(15*time.Minute), nil),
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -62,8 +62,8 @@ Auxiliary channels store disposable, pre-transform derived image buffers alongsi
 | `GET` | `/` | Public | — | `302` redirect to `https://hdr.toys/?gallery_api_url=<self>&gallery_name=<name>` (or JSON if `Accept: application/json`) |
 | `GET` | `/open` | Public | — | `302` redirect to `https://hdr.toys/?gallery_api_url=<self>&image_id=<a>` |
 | `GET` | `/h/{id}` | Public | — | `302` redirect to `https://hdr.toys/?gallery_api_url=<self>&handoff=<id>` |
-| `GET` | `/capabilities` | Public | — | Advertise `protocol` (`hdrtoys-lp` v2), `profiles`, `caps`, `permissions`, `limits`, and `library` |
-| `POST` | `/auth/session` | Public | — | Exchange Tailnet WhoIs identity or bearer token for a short-lived session bearer token |
+| `GET` | `/capabilities` | Public | — | Advertise `protocol` (`hdrtoys-lp` v2), `profiles`, `caps`, `permissions`, `limits`, `library`, and `auth` (active access provider, see [AUTH.md](AUTH.md)) |
+| `POST` | `/auth/session` | Session exchange | — | Exchange Tailnet WhoIs identity or bearer token (plus the access provider's challenge, e.g. `{"pin"}`) for a short-lived session bearer token |
 | `GET` | `/assets/count` | Authenticated | `library:read` | Count matching assets (`{ total, count, exact }`) |
 | `GET` | `/assets/range` | Authenticated | `library:read` | Offset/limit slice (`{ total, exact, offset, limit, assets[] }`, `limit <= 500`, `fields=grid|full`) |
 | `GET` | `/assets` | Authenticated | `library:read` | Cursor-paginated list (`{ assets[], nextCursor, total }`, `limit <= 200`) |

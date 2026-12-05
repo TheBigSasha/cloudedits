@@ -56,7 +56,7 @@ components:
   schemas:
     CapabilitiesResponse:
       type: object
-      required: [version, protocol, profiles, caps, permissions, limits, library]
+      required: [version, protocol, profiles, caps, permissions, limits, library, auth]
       properties:
         version:
           type: integer
@@ -96,6 +96,52 @@ components:
               type: string
             scratch:
               type: string
+        auth:
+          $ref: "#/components/schemas/AuthDescriptor"
+    AuthDescriptor:
+      type: object
+      description: Active access provider (see docs/AUTH.md). Clients pick their unlock flow from `mode` and must treat an unknown mode as unsupported, never as `none`.
+      required: [mode, bearerRequired, session, methods, pinRequired]
+      properties:
+        mode:
+          type: string
+          description: "`none` (peer identity alone), `pin` (library PIN on top of peer identity), or `oidc` (reserved)."
+        bearerRequired:
+          type: boolean
+          description: True when requests without an `Authorization` bearer are refused, so every protected URL (thumbnails included) must be fetched with the session bearer.
+        session:
+          type: string
+          description: Path of the session exchange endpoint (`/auth/session`).
+        pin:
+          type: object
+          required: [minDigits, maxDigits]
+          properties:
+            minDigits:
+              type: integer
+            maxDigits:
+              type: integer
+        methods:
+          type: array
+          description: Pre-provider shape kept for older clients; `["pin"]` when mode is `pin`, otherwise empty.
+          items:
+            type: string
+        pinRequired:
+          type: boolean
+          description: Pre-provider shape kept for older clients; equal to `mode == "pin"`.
+    AuthChallenge:
+      type: object
+      required: [error, message, authMethod]
+      properties:
+        error:
+          type: string
+          description: "`pin_required`, `invalid_pin`, or `too_many_attempts`."
+        message:
+          type: string
+        authMethod:
+          type: string
+          description: The active access provider mode.
+        retryAfterSec:
+          type: integer
     AssetSummary:
       type: object
       required: [id, name, relPath, folderId, kind, sizeBytes, sourceRevision]
@@ -389,6 +435,17 @@ paths:
   /auth/session:
     post:
       summary: Exchange Tailnet peer identity or bearer token for a short-lived session token
+      description: The static bearer token opens a session directly. Otherwise the caller needs a verified peer identity (tailnet owner or direct local connection) or a live session, and must satisfy the access provider (`pin` mode reads `{"pin"}` from the JSON body; attempts are rate limited per client and globally).
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                pin:
+                  type: string
+                  description: 4-6 digit library PIN when the access provider is `pin`.
       responses:
         "200":
           description: Issued session token and expiry
@@ -410,7 +467,17 @@ paths:
                     items:
                       type: string
         "401":
-          description: Unauthorized
+          description: Unauthorized, or an access provider challenge (`pin_required`, `invalid_pin`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthChallenge"
+        "429":
+          description: Too many incorrect PIN attempts (`too_many_attempts`, with `Retry-After`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthChallenge"
   /assets/count:
     get:
       summary: Count matching assets

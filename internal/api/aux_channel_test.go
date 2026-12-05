@@ -482,7 +482,7 @@ func TestAuxChannelCORSOriginAndPermissions(t *testing.T) {
 
 	// 3. Read-only session token (asset:read only) grants GET but NOT media:write (PUT/DELETE -> 403),
 	// and ?bt= query parameter credentials are rejected (401).
-	readTok, _ := srv.sessions.Issue(&auth.Principal{
+	readTok, _ := srv.gate.Sessions().Issue(&auth.Principal{
 		Subject: "tailnet:alice",
 		Scopes:  map[auth.Permission]bool{auth.PermAssetRead: true},
 	})
@@ -519,7 +519,7 @@ func TestAuxChannelCORSOriginAndPermissions(t *testing.T) {
 	}
 
 	// 4. Session with media:write can DELETE even from remote address.
-	writerTok, _ := srv.sessions.Issue(&auth.Principal{
+	writerTok, _ := srv.gate.Sessions().Issue(&auth.Principal{
 		Subject: "user:editor",
 		Scopes:  map[auth.Permission]bool{auth.PermMediaWrite: true},
 	})

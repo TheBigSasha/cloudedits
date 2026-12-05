@@ -249,12 +249,11 @@ func TestForeignOriginRefusedForTailnetIdentity(t *testing.T) {
 	srv, _, _ := newTestServer(t, "")
 	opts := srv.opts
 	opts.PublicBaseURL = "https://library.tail1234.ts.net"
-	opts.Auth = &auth.CompositeAuthenticator{
-		Sessions: opts.Sessions,
+	opts.Gate = auth.NewGate(auth.PeerIdentity{
 		WhoIs: func(context.Context, string) (string, bool, error) {
 			return "owner@example.com", true, nil
 		},
-	}
+	}, nil, nil)
 	tn, err := New(opts)
 	if err != nil {
 		t.Fatal(err)

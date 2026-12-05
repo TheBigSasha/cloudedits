@@ -3,6 +3,7 @@
 package config
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -15,6 +16,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/thebigsasha/cloudedits/internal/auth"
 )
 
 // FolderConfig defines one configured photo root folder.
@@ -33,11 +36,16 @@ type Config struct {
 	SidecarDir  string `json:"sidecarDir,omitempty"`
 	AuthMode    string `json:"authMode"` // "tailnet" | "token" | "loopback"
 	BearerToken string `json:"bearerToken,omitempty"`
+	// AuthProvider selects the library access provider ("none", "pin", or
+	// the reserved "oidc"). Empty derives it from PinHash; see docs/AUTH.md.
+	AuthProvider string `json:"authProvider,omitempty"`
 	// PinHash stores a salted PBKDF2-HMAC-SHA256 digest of an optional 4-6
 	// digit library PIN required on POST /auth/session before clients can open
 	// the library. Never stores the plaintext PIN.
-	PinHash     string `json:"pinHash,omitempty"`
-	ListenAddr  string `json:"listenAddr,omitempty"`
+	PinHash string `json:"pinHash,omitempty"`
+	// OIDC is the reserved OpenID Connect provider configuration.
+	OIDC       *auth.OIDCConfig `json:"oidc,omitempty"`
+	ListenAddr string           `json:"listenAddr,omitempty"`
 	// PublicURL and TailscaleIP are the tailnet address of the enrolled node,
 	// recorded when it last came up so commands that do not start the node
 	// (qr, status, the setup wizard) can show where the library is reachable.
@@ -358,3 +366,36 @@ func randomHex(nBytes int) string {
 	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
 }
+
+// AuthSpec returns the configured access provider spec.
+func (c *Config) AuthSpec() auth.ProviderSpec {
+	return auth.ProviderSpec{Mode: auth.Mode(c.AuthProvider), PinHash: c.PinHash, OIDC: c.OIDC}
+}
+
+// SameAuth reports whether c and other select the same access provider with
+// the same settings.
+func (c *Config) SameAuth(other *Config) bool {
+	a, _ := json.Marshal([]any{c.AuthSpec().EffectiveMode(), strings.TrimSpace(c.PinHash), c.OIDC})
+	b, _ := json.Marshal([]any{other.AuthSpec().EffectiveMode(), strings.TrimSpace(other.PinHash), other.OIDC})
+	return bytes.Equal(a, b)
+}
+
+// SetPIN validates and stores a library PIN (as a salted hash) and selects
+// the pin provider. An empty pin clears it and returns to the default
+// provider. It is the one place the CLI and the setup wizard change the PIN.
+func (c *Config) SetPIN(pin string) error {
+	pin = strings.TrimSpace(pin)
+	if pin == "" {
+		c.PinHash, c.AuthProvider = "", ""
+		return nil
+	}
+	hash, err := auth.HashPIN(pin)
+	if err != nil {
+		return err
+	}
+	c.PinHash, c.AuthProvider = hash, ""
+	return nil
+}
+
+// PINEnabled reports whether a library PIN is configured.
+func (c *Config) PINEnabled() bool { return strings.TrimSpace(c.PinHash) != "" }

@@ -43,7 +43,7 @@ const (
 	// client may attach. A header missing here fails the CORS preflight, so
 	// the request never reaches its handler.
 	corsAllowHeaders = "Authorization, Content-Type, Range, If-Range, If-None-Match, Idempotency-Key, " +
-		"X-HDRT-Profile, X-HDRT-Source-Revision, X-HDRT-Edit-Revision, X-HDRT-Pin, " +
+		"X-HDRT-Profile, X-HDRT-Source-Revision, X-HDRT-Edit-Revision, " +
 		"X-HDRToys-Client, X-HDRToys-Image-Id, X-HDRToys-Render-Id, " +
 		"X-HDRToys-Variant-Id, X-HDRToys-Channel, X-HDRToys-Filename, X-HDRToys-Schema-Version"
 )
@@ -61,10 +61,11 @@ type Options struct {
 	Index          *index.Index
 	Thumbs         *thumb.Service
 	Handoffs       *handoff.Store
-	Auth           auth.Authenticator
-	Authorizer     auth.Authorizer
-	Sessions       *auth.SessionManager
-	Clock          *hlc.Clock
+	// Gate authenticates every request. Nil means a loopback-only Gate with
+	// no access provider (ModeNone).
+	Gate       *auth.Gate
+	Authorizer auth.Authorizer
+	Clock      *hlc.Clock
 }
 
 // Server serves the hdr.toys Remote Library HTTP API v1.
@@ -73,10 +74,8 @@ type Server struct {
 	idx           *index.Index
 	thumbs        *thumb.Service
 	handoffs      *handoff.Store
-	auth          auth.Authenticator
+	gate          *auth.Gate
 	authz         auth.Authorizer
-	sessions      *auth.SessionManager
-	pinLimiter    *auth.PinRateLimiter
 	clock         *hlc.Clock
 	v1Clock       *hlc.Clock
 	v1Seed        sync.Once
@@ -109,17 +108,11 @@ func New(opts Options) (*Server, error) {
 	if opts.Handoffs == nil {
 		opts.Handoffs = handoff.NewStore(5 * time.Minute)
 	}
-	if opts.Sessions == nil {
-		opts.Sessions = auth.NewSessionManager(30 * time.Minute)
-	}
 	if opts.Authorizer == nil {
 		opts.Authorizer = auth.DefaultAuthorizer{}
 	}
-	if opts.Auth == nil {
-		opts.Auth = &auth.CompositeAuthenticator{
-			Sessions:      opts.Sessions,
-			AllowLoopback: true,
-		}
+	if opts.Gate == nil {
+		opts.Gate = auth.NewGate(auth.PeerIdentity{AllowLoopback: true}, nil, nil)
 	}
 	if opts.Clock == nil {
 		opts.Clock = hlc.NewClock("cloudedits", nil)
@@ -138,11 +131,9 @@ func New(opts Options) (*Server, error) {
 		idx:       opts.Index,
 		thumbs:    opts.Thumbs,
 		handoffs:  opts.Handoffs,
-		auth:       opts.Auth,
-		authz:      opts.Authorizer,
-		sessions:   opts.Sessions,
-		pinLimiter: auth.NewPinRateLimiter(),
-		clock:      opts.Clock,
+		gate:      opts.Gate,
+		authz:     opts.Authorizer,
+		clock:     opts.Clock,
 		v1Clock:   hlc.NewClock("v1", func() time.Time { return time.UnixMilli(1) }),
 		streamSem: make(chan struct{}, maxConcurrentStreams),
 	}
@@ -195,7 +186,7 @@ func (s *Server) coreRoutes() []RouteSpec {
 		{Method: http.MethodGet, Pattern: "/open", Auth: auth.AuthPublic, ResourceScope: auth.ScopeNone, SLOBudgetMs: 15, Handler: s.handleOpenRedirect},
 		{Method: http.MethodGet, Pattern: "/h/{id}", Auth: auth.AuthPublic, ResourceScope: auth.ScopeNone, SLOBudgetMs: 15, Handler: s.handleHandoffRedirect},
 		{Method: http.MethodGet, Pattern: "/capabilities", Auth: auth.AuthPublic, ResourceScope: auth.ScopeNone, SLOBudgetMs: 15, Handler: s.handleCapabilities},
-		{Method: http.MethodPost, Pattern: "/auth/session", Auth: auth.AuthPublic, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 25, Handler: s.handleAuthSession},
+		{Method: http.MethodPost, Pattern: auth.SessionExchangePath, Auth: auth.AuthSessionExchange, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 250, Handler: s.handleAuthSession},
 
 		{Method: http.MethodGet, Pattern: "/assets/count", Auth: auth.AuthAuthenticated, Permission: auth.PermLibraryRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 30, Handler: s.handleAssetsCount},
 		{Method: http.MethodGet, Pattern: "/assets/range", Auth: auth.AuthAuthenticated, Permission: auth.PermLibraryRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 60, Handler: s.handleAssetsRange},
@@ -223,6 +214,10 @@ func (s *Server) coreRoutes() []RouteSpec {
 	}
 }
 
+// wrapRoute is the only place a route's auth policy is enforced: handlers
+// never authenticate. Authenticated routes get the caller's Principal from
+// the Gate and the Authorizer's verdict; the session exchange route gets the
+// Gate's issued Session in its request context.
 func (s *Server) wrapRoute(spec RouteSpec) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if s.preHandle(w, r) {
@@ -231,9 +226,8 @@ func (s *Server) wrapRoute(spec RouteSpec) http.HandlerFunc {
 		switch spec.Auth {
 		case auth.AuthPublic:
 			spec.Handler(w, r)
-			return
 		case auth.AuthAuthenticated:
-			p, err := s.auth.Authenticate(r)
+			p, err := s.gate.Authenticate(r)
 			if err != nil {
 				writeError(w, http.StatusUnauthorized, "unauthorized")
 				return
@@ -251,18 +245,47 @@ func (s *Server) wrapRoute(spec RouteSpec) http.HandlerFunc {
 				return
 			}
 			spec.Handler(w, r)
-			return
+		case auth.AuthSessionExchange:
+			sess, err := s.gate.Exchange(r)
+			var ch *auth.Challenge
+			if errors.As(err, &ch) {
+				writeChallenge(w, s.gate.Provider().Mode(), ch)
+				return
+			}
+			if err != nil {
+				writeError(w, http.StatusUnauthorized, "unauthorized")
+				return
+			}
+			spec.Handler(w, r.WithContext(context.WithValue(r.Context(), sessionKey{}, sess)))
 		case auth.AuthDevOnly:
 			if !auth.IsTrustedLoopbackRequest(r) {
 				writeError(w, http.StatusForbidden, "loopback only")
 				return
 			}
 			spec.Handler(w, r)
-			return
 		default:
 			writeError(w, http.StatusInternalServerError, "misconfigured route auth")
 		}
 	}
+}
+
+// sessionKey carries the Gate-issued auth.Session to the exchange handler.
+type sessionKey struct{}
+
+// writeChallenge serializes a provider challenge in the flat shape clients
+// key on ({"error": "pin_required", ...}).
+func writeChallenge(w http.ResponseWriter, mode auth.Mode, ch *auth.Challenge) {
+	body := map[string]any{
+		"error":      ch.Code,
+		"message":    ch.Message,
+		"authMethod": string(mode),
+	}
+	if sec := ch.RetryAfterSeconds(); sec > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(sec))
+		body["retryAfterSec"] = sec
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, ch.Status, body)
 }
 
 func (s *Server) withHeadersLaw(next http.Handler) http.Handler {
@@ -472,15 +495,6 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 		lib["scratch"] = s.opts.ScratchName
 	}
 
-	pinRequired := false
-	if pa, ok := s.auth.(auth.PinAuthenticator); ok && pa.HasPIN() {
-		pinRequired = true
-	}
-	authMethods := []string{}
-	if pinRequired {
-		authMethods = append(authMethods, "pin")
-	}
-
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version": 1,
 		"protocol": map[string]any{
@@ -491,10 +505,7 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 		"profiles":    []string{remoteLibraryProfile},
 		"caps":        caps,
 		"permissions": perms,
-		"auth": map[string]any{
-			"methods":     authMethods,
-			"pinRequired": pinRequired,
-		},
+		"auth":        s.gate.Describe(),
 		"limits": map[string]any{
 			"maxOpsBatch":           maxOpsBatch,
 			"maxOpsBodyBytes":       maxOpsBodyBytes,
@@ -508,78 +519,25 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleAuthSession serializes the session wrapRoute obtained from
+// Gate.Exchange.
 func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
-	var (
-		p   *auth.Principal
-		err error
-	)
-	if pa, ok := s.auth.(auth.PinAuthenticator); ok && pa.HasPIN() {
-		p, err = pa.AuthenticateBase(r)
-		if err != nil {
-			writeError(w, http.StatusUnauthorized, "unauthorized")
-			return
-		}
-		// Extract PIN from optional JSON body or X-HDRT-Pin header.
-		pin := strings.TrimSpace(r.Header.Get("X-HDRT-Pin"))
-		if pin == "" && r.Body != nil {
-			var body struct {
-				PIN string `json:"pin"`
-			}
-			dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
-			if derr := dec.Decode(&body); derr == nil {
-				pin = strings.TrimSpace(body.PIN)
-			}
-		}
-		if pin == "" {
-			writeJSON(w, http.StatusUnauthorized, map[string]any{
-				"error":      "pin_required",
-				"message":    "Library PIN required",
-				"authMethod": "pin",
-			})
-			return
-		}
-		if allowed, retryAfter := s.pinLimiter.Allow(r.RemoteAddr); !allowed {
-			sec := int(retryAfter.Seconds())
-			if sec < 1 {
-				sec = 1
-			}
-			w.Header().Set("Retry-After", strconv.Itoa(sec))
-			writeJSON(w, http.StatusTooManyRequests, map[string]any{
-				"error":         "too_many_attempts",
-				"message":       fmt.Sprintf("Too many incorrect PIN attempts. Try again in %ds.", sec),
-				"authMethod":    "pin",
-				"retryAfterSec": sec,
-			})
-			return
-		}
-		if !auth.VerifyPIN(pin, pa.PinHashValue()) {
-			s.pinLimiter.RecordFailure(r.RemoteAddr)
-			writeJSON(w, http.StatusUnauthorized, map[string]any{
-				"error":      "invalid_pin",
-				"message":    "Incorrect library PIN",
-				"authMethod": "pin",
-			})
-			return
-		}
-		s.pinLimiter.Reset(r.RemoteAddr)
-	} else {
-		p, err = s.auth.Authenticate(r)
-		if err != nil {
-			writeError(w, http.StatusUnauthorized, "unauthorized")
-			return
-		}
+	sess, ok := r.Context().Value(sessionKey{}).(auth.Session)
+	if !ok {
+		writeError(w, http.StatusInternalServerError, "session exchange ran outside the gate")
+		return
 	}
-	token, exp := s.sessions.Issue(p)
-	perms := make([]string, 0, len(p.Scopes))
-	for perm, ok := range p.Scopes {
-		if ok {
+	perms := make([]string, 0, len(sess.Principal.Scopes))
+	for _, perm := range auth.OwnerPermissions() {
+		if sess.Principal.Scopes[perm] {
 			perms = append(perms, string(perm))
 		}
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]any{
-		"token":       token,
-		"subject":     p.Subject,
-		"expiresAt":   exp.Format(time.RFC3339),
+		"token":       sess.Token,
+		"subject":     sess.Principal.Subject,
+		"expiresAt":   sess.ExpiresAt.Format(time.RFC3339),
 		"permissions": perms,
 	})
 }

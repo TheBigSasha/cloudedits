@@ -448,7 +448,7 @@ func TestConfigReloadLoopUpdatesIndexWatchAndStatusLive(t *testing.T) {
 	reloadDone := make(chan struct{})
 	go func() {
 		defer close(reloadDone)
-		configReloadLoop(ctx, dataDir, cliExtra, idx, status, t.Logf)
+		configReloadLoop(ctx, dataDir, cliExtra, idx, nil, status, t.Logf)
 	}()
 	serveDone := make(chan error, 1)
 	go func() {

@@ -1,28 +1,45 @@
 package auth
 
 import (
-	"crypto/hmac"
+	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
 )
 
 const (
-	pinHashPrefix     = "pinv1$"
-	pinSaltBytes      = 16
-	pinKeyBytes       = 32
-	pinPBKDF2Iters    = 100_000
-	pinMinDigits      = 4
-	pinMaxDigits      = 6
-	pinMaxFailures    = 5
-	pinLockoutWindow  = 60 * time.Second
+	pinHashPrefix  = "pinv1$"
+	pinSaltBytes   = 16
+	pinKeyBytes    = 32
+	pinPBKDF2Iters = 100_000
+	pinMinDigits   = 4
+	pinMaxDigits   = 6
+
+	// Per client (remote address): pinClientFailures wrong PINs within
+	// pinClientWindow lock that client out for pinBaseLockout, doubling on
+	// every further lockout up to pinMaxLockout. A correct PIN clears it.
+	pinClientFailures = 5
+	pinClientWindow   = time.Minute
+	pinBaseLockout    = time.Minute
+	pinMaxLockout     = time.Hour
+	// Across all clients: at most pinGlobalFailures wrong PINs within
+	// pinGlobalWindow, so spreading guesses over many addresses buys nothing.
+	// 30 per 15 minutes bounds an attacker to 2,880 guesses a day: a 4-digit
+	// PIN survives about 1.7 days on average, a 6-digit one about half a year.
+	pinGlobalFailures = 30
+	pinGlobalWindow   = 15 * time.Minute
+	// pinMaxTrackedClients bounds the per-client table; beyond it new
+	// clients are refused until entries age out.
+	pinMaxTrackedClients = 1024
 )
 
 // ValidatePIN checks that pin consists of 4 to 6 ASCII digits.
@@ -39,7 +56,9 @@ func ValidatePIN(pin string) error {
 }
 
 // HashPIN validates a 4-6 digit PIN and returns a salted PBKDF2-HMAC-SHA256
-// digest suitable for storing in config.json.
+// digest suitable for storing in config.json. A short numeric PIN is
+// recoverable offline from its digest whatever the KDF, so the digest must
+// stay as private as the config file itself (0600).
 func HashPIN(pin string) (string, error) {
 	if err := ValidatePIN(pin); err != nil {
 		return "", err
@@ -48,81 +67,101 @@ func HashPIN(pin string) (string, error) {
 	if _, err := rand.Read(salt); err != nil {
 		return "", fmt.Errorf("generate PIN salt: %w", err)
 	}
-	dk := pbkdf2SHA256([]byte(pin), salt, pinPBKDF2Iters, pinKeyBytes)
+	dk, err := pbkdf2.Key(sha256.New, pin, salt, pinPBKDF2Iters, pinKeyBytes)
+	if err != nil {
+		return "", err
+	}
 	return pinHashPrefix + hex.EncodeToString(salt) + "$" + hex.EncodeToString(dk), nil
+}
+
+// parsePINHash splits a HashPIN digest into salt and derived key.
+func parsePINHash(encoded string) (salt, dk []byte, err error) {
+	rest, ok := strings.CutPrefix(strings.TrimSpace(encoded), pinHashPrefix)
+	if !ok {
+		return nil, nil, errors.New("library PIN hash has an unknown format")
+	}
+	saltHex, dkHex, ok := strings.Cut(rest, "$")
+	if !ok {
+		return nil, nil, errors.New("library PIN hash is malformed")
+	}
+	salt, err = hex.DecodeString(saltHex)
+	if err != nil || len(salt) != pinSaltBytes {
+		return nil, nil, errors.New("library PIN hash has an invalid salt")
+	}
+	dk, err = hex.DecodeString(dkHex)
+	if err != nil || len(dk) != pinKeyBytes {
+		return nil, nil, errors.New("library PIN hash has an invalid digest")
+	}
+	return salt, dk, nil
 }
 
 // VerifyPIN reports whether pin matches a hash produced by HashPIN.
 func VerifyPIN(pin, encoded string) bool {
-	if !strings.HasPrefix(encoded, pinHashPrefix) {
+	salt, want, err := parsePINHash(encoded)
+	if err != nil {
 		return false
 	}
-	rest := strings.TrimPrefix(encoded, pinHashPrefix)
-	saltHex, dkHex, ok := strings.Cut(rest, "$")
-	if !ok || saltHex == "" || dkHex == "" {
-		return false
-	}
-	salt, err := hex.DecodeString(saltHex)
-	if err != nil || len(salt) != pinSaltBytes {
-		return false
-	}
-	want, err := hex.DecodeString(dkHex)
-	if err != nil || len(want) != pinKeyBytes {
-		return false
-	}
-	got := pbkdf2SHA256([]byte(pin), salt, pinPBKDF2Iters, pinKeyBytes)
-	return subtle.ConstantTimeCompare(got, want) == 1
+	got, err := pbkdf2.Key(sha256.New, pin, salt, pinPBKDF2Iters, pinKeyBytes)
+	return err == nil && subtle.ConstantTimeCompare(got, want) == 1
 }
 
-// pbkdf2SHA256 implements RFC 2898 PBKDF2 with HMAC-SHA256 using only stdlib.
-func pbkdf2SHA256(password, salt []byte, iter, keyLen int) []byte {
-	hashLen := sha256.Size
-	numBlocks := (keyLen + hashLen - 1) / hashLen
-	out := make([]byte, 0, numBlocks*hashLen)
-	var blockBuf [4]byte
-	for block := 1; block <= numBlocks; block++ {
-		blockBuf[0] = byte(block >> 24)
-		blockBuf[1] = byte(block >> 16)
-		blockBuf[2] = byte(block >> 8)
-		blockBuf[3] = byte(block)
+// pinProvider requires the library PIN on top of a verified peer identity.
+// The PIN is a second factor, never the only one: the Gate calls Unlock only
+// for callers it has already identified as the owner.
+type pinProvider struct {
+	hash    string
+	limiter *pinLimiter
+}
 
-		mac := hmac.New(sha256.New, password)
-		mac.Write(salt)
-		mac.Write(blockBuf[:])
-		u := mac.Sum(nil)
-		t := make([]byte, len(u))
-		copy(t, u)
-
-		for i := 1; i < iter; i++ {
-			mac.Reset()
-			mac.Write(u)
-			u = mac.Sum(u[:0])
-			for j := range t {
-				t[j] ^= u[j]
-			}
-		}
-		out = append(out, t...)
+func newPINProvider(hash string) (*pinProvider, error) {
+	if strings.TrimSpace(hash) == "" {
+		return nil, errors.New(`auth provider "pin" needs a library PIN; set one with "cloudedits pin set"`)
 	}
-	return out[:keyLen]
-}
-
-// PinRateLimiter throttles failed PIN attempts per remote host so a 4-6 digit
-// PIN cannot be brute-forced over the network.
-type PinRateLimiter struct {
-	mu       sync.Mutex
-	attempts map[string][]time.Time
-	now      func() time.Time
-}
-
-// NewPinRateLimiter returns a rate limiter for PIN verification.
-func NewPinRateLimiter() *PinRateLimiter {
-	return &PinRateLimiter{
-		attempts: map[string][]time.Time{},
-		now:      time.Now,
+	if _, _, err := parsePINHash(hash); err != nil {
+		return nil, err
 	}
+	return &pinProvider{hash: strings.TrimSpace(hash), limiter: newPINLimiter(time.Now)}, nil
 }
 
-func normalizeRateLimitKey(remoteAddr string) string {
+func (p *pinProvider) Mode() Mode          { return ModePIN }
+func (p *pinProvider) AmbientAccess() bool { return false }
+
+func (p *pinProvider) Describe(d *Descriptor) {
+	d.PIN = &PINDescriptor{MinDigits: pinMinDigits, MaxDigits: pinMaxDigits}
+	d.Methods = []string{string(ModePIN)}
+	d.PinRequired = true
+}
+
+// Unlock reads {"pin": "<digits>"} from the request body. Each attempt is
+// reserved in the limiter before the PIN is checked, so concurrent guesses
+// are all counted, and only a correct PIN refunds the reservation.
+func (p *pinProvider) Unlock(r *http.Request, who *Principal) (*Principal, error) {
+	var body struct {
+		PIN string `json:"pin"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&body)
+	}
+	pin := strings.TrimSpace(body.PIN)
+	if pin == "" {
+		return nil, &Challenge{Status: http.StatusUnauthorized, Code: "pin_required", Message: "Library PIN required"}
+	}
+	key := clientKey(r.RemoteAddr)
+	if ok, retry := p.limiter.reserve(key); !ok {
+		c := &Challenge{Status: http.StatusTooManyRequests, Code: "too_many_attempts", RetryAfter: retry}
+		c.Message = fmt.Sprintf("Too many incorrect PIN attempts. Try again in %ds.", c.RetryAfterSeconds())
+		return nil, c
+	}
+	if ValidatePIN(pin) != nil || !VerifyPIN(pin, p.hash) {
+		return nil, &Challenge{Status: http.StatusUnauthorized, Code: "invalid_pin", Message: "Incorrect library PIN"}
+	}
+	p.limiter.succeeded(key)
+	return who, nil
+}
+
+// clientKey reduces a remote address to its host, so reconnecting from a new
+// source port does not reset the count.
+func clientKey(remoteAddr string) string {
 	if h, _, err := net.SplitHostPort(strings.TrimSpace(remoteAddr)); err == nil && h != "" {
 		return h
 	}
@@ -132,64 +171,82 @@ func normalizeRateLimitKey(remoteAddr string) string {
 	return "unknown"
 }
 
-// Allow reports whether remoteAddr may attempt PIN verification, or returns
-// the remaining cooldown duration when rate-limited.
-func (l *PinRateLimiter) Allow(remoteAddr string) (bool, time.Duration) {
-	if l == nil {
-		return true, 0
-	}
-	key := normalizeRateLimitKey(remoteAddr)
-	now := l.now()
-	cutoff := now.Add(-pinLockoutWindow)
+// pinLimiter counts PIN attempts. An attempt is reserved (counted as a
+// failure) before verification and refunded only on success, inside one
+// critical section, so there is no window in which parallel guesses go
+// uncounted.
+type pinLimiter struct {
+	mu      sync.Mutex
+	now     func() time.Time
+	clients map[string]*pinClient
+	global  []time.Time
+}
 
+type pinClient struct {
+	failures    []time.Time
+	lockouts    int
+	lockedUntil time.Time
+}
+
+func newPINLimiter(now func() time.Time) *pinLimiter {
+	return &pinLimiter{now: now, clients: map[string]*pinClient{}}
+}
+
+// reserve records an attempt for key, or refuses it with the time to wait.
+func (l *pinLimiter) reserve(key string) (bool, time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	kept := pruneTimes(l.attempts[key], cutoff)
-	if len(kept) == 0 {
-		delete(l.attempts, key)
-		return true, 0
+	now := l.now()
+	l.global = keepAfter(l.global, now.Add(-pinGlobalWindow))
+	l.pruneLocked(now)
+
+	c := l.clients[key]
+	if c != nil && now.Before(c.lockedUntil) {
+		return false, c.lockedUntil.Sub(now)
 	}
-	l.attempts[key] = kept
-	if len(kept) >= pinMaxFailures {
-		retryAfter := kept[0].Add(pinLockoutWindow).Sub(now)
-		if retryAfter < time.Second {
-			retryAfter = time.Second
+	if len(l.global) >= pinGlobalFailures {
+		return false, l.global[0].Add(pinGlobalWindow).Sub(now)
+	}
+	if c == nil {
+		if len(l.clients) >= pinMaxTrackedClients {
+			return false, pinClientWindow
 		}
-		return false, retryAfter
+		c = &pinClient{}
+		l.clients[key] = c
+	}
+	c.failures = append(keepAfter(c.failures, now.Add(-pinClientWindow)), now)
+	l.global = append(l.global, now)
+	if len(c.failures) >= pinClientFailures {
+		c.lockedUntil = now.Add(min(pinBaseLockout<<min(c.lockouts, 6), pinMaxLockout))
+		c.lockouts++
+		c.failures = nil
 	}
 	return true, 0
 }
 
-// RecordFailure records a failed PIN attempt for remoteAddr.
-func (l *PinRateLimiter) RecordFailure(remoteAddr string) {
-	if l == nil {
-		return
-	}
-	key := normalizeRateLimitKey(remoteAddr)
-	now := l.now()
-	cutoff := now.Add(-pinLockoutWindow)
-
+// succeeded refunds key's reserved attempt and clears its lockout history.
+func (l *pinLimiter) succeeded(key string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	kept := pruneTimes(l.attempts[key], cutoff)
-	l.attempts[key] = append(kept, now)
+	delete(l.clients, key)
+	if n := len(l.global); n > 0 {
+		l.global = l.global[:n-1]
+	}
 }
 
-// Reset clears failure history for remoteAddr after a successful unlock.
-func (l *PinRateLimiter) Reset(remoteAddr string) {
-	if l == nil {
-		return
+// pruneLocked drops clients with no recent failures whose escalation has
+// cooled down (pinMaxLockout after the last lockout ended), keeping the
+// table bounded.
+func (l *pinLimiter) pruneLocked(now time.Time) {
+	for key, c := range l.clients {
+		c.failures = keepAfter(c.failures, now.Add(-pinClientWindow))
+		if len(c.failures) == 0 && !now.Before(c.lockedUntil.Add(pinMaxLockout)) {
+			delete(l.clients, key)
+		}
 	}
-	key := normalizeRateLimitKey(remoteAddr)
-	l.mu.Lock()
-	delete(l.attempts, key)
-	l.mu.Unlock()
 }
 
-func pruneTimes(ts []time.Time, cutoff time.Time) []time.Time {
-	if len(ts) == 0 {
-		return nil
-	}
+func keepAfter(ts []time.Time, cutoff time.Time) []time.Time {
 	out := ts[:0]
 	for _, t := range ts {
 		if t.After(cutoff) {

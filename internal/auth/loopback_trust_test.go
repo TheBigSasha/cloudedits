@@ -38,7 +38,7 @@ func TestIsLoopbackHost(t *testing.T) {
 // Loopback trust is ambient: it must hold only for a direct connection from
 // this machine addressed to this machine.
 func TestLoopbackTrustDefeatsRebindingAndProxies(t *testing.T) {
-	a := &CompositeAuthenticator{AllowLoopback: true, StaticToken: "secret-123"}
+	a := NewGate(PeerIdentity{AllowLoopback: true, StaticToken: "secret-123"}, nil, nil)
 	req := func(remote, host string, hdr ...string) *http.Request {
 		r := httptest.NewRequest(http.MethodGet, "http://placeholder/assets", nil)
 		r.RemoteAddr, r.Host = remote, host
