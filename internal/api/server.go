@@ -124,6 +124,9 @@ func New(opts Options) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	if origins.any && opts.Gate.UsesAmbientIdentity() {
+		return nil, errors.New(`allowed origin "*" needs --require-token: while tailnet or loopback identity is trusted, any web page could use it; list origins explicitly instead`)
+	}
 
 	s := &Server{
 		opts:      opts,
@@ -299,7 +302,7 @@ func (s *Server) withHeadersLaw(next http.Handler) http.Handler {
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Add("Vary", "Origin")
 		if origin := r.Header.Get("Origin"); origin != "" {
-			if !s.origins.allows(r, origin) {
+			if !s.origins.allows(r, origin, s.gate.UsesAmbientIdentity()) {
 				// Refuse before routing or authentication: callers are
 				// authenticated by network position, so a foreign page must
 				// not be able to borrow it (nor trigger preflight-free writes).
