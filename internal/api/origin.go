@@ -57,6 +57,21 @@ func canonicalOrigin(raw string) (string, bool) {
 	return scheme + "://" + host, true
 }
 
+// editorOriginEntries returns the browser origins to allow for the configured
+// editor base URL. When EditorBaseURL is the canonical https://hdr.toys apex
+// (or https://www.hdr.toys), both apex and www are included because https://hdr.toys
+// redirects apex navigations to https://www.hdr.toys.
+func editorOriginEntries(editorBaseURL string) []string {
+	entries := []string{editorBaseURL}
+	switch canon, ok := canonicalOrigin(editorBaseURL); {
+	case ok && canon == "https://hdr.toys":
+		entries = append(entries, "https://www.hdr.toys")
+	case ok && canon == "https://www.hdr.toys":
+		entries = append(entries, "https://hdr.toys")
+	}
+	return entries
+}
+
 // newOriginPolicy builds the allowlist. Each entry is an origin or base URL
 // ("https://hdr.toys"), a subdomain wildcard ("https://*.example.com"), or
 // "*" to disable origin enforcement entirely. Empty entries are skipped;

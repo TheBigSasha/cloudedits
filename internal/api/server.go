@@ -123,7 +123,9 @@ func New(opts Options) (*Server, error) {
 		opts.Clock = hlc.NewClock("cloudedits", nil)
 	}
 
-	origins, err := newOriginPolicy(append([]string{opts.EditorBaseURL, opts.PublicBaseURL}, opts.AllowedOrigins...)...)
+	allowed := append(editorOriginEntries(opts.EditorBaseURL), opts.PublicBaseURL)
+	allowed = append(allowed, opts.AllowedOrigins...)
+	origins, err := newOriginPolicy(allowed...)
 	if err != nil {
 		return nil, err
 	}

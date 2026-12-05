@@ -52,7 +52,7 @@ func TestForeignOriginCannotBorrowAmbientAuth(t *testing.T) {
 	editsPath := filepath.Join(photoDir, ".hdrtoys", "IMG_0001.JPG.edits")
 	op := `[{"hlc":"019a2f0012ab-0001-evil","device":"evil","assetKey":"` + assetID + `","field":"rating","value":1}]`
 
-	for _, origin := range []string{"https://evil.example", "null", "https://hdr.toys.evil.example", "http://hdr.toys", "https://hdr.toys:8443", "file://", "evil"} {
+	for _, origin := range []string{"https://evil.example", "null", "https://hdr.toys.evil.example", "https://www.hdr.toys.evil.example", "https://evil.hdr.toys", "http://hdr.toys", "http://www.hdr.toys", "https://hdr.toys:8443", "file://", "evil"} {
 		for _, p := range []probe{
 			{path: "/assets"},
 			{path: "/capabilities"},
@@ -80,20 +80,22 @@ func TestForeignOriginCannotBorrowAmbientAuth(t *testing.T) {
 		t.Fatalf("a cross-site request wrote %s (stat err=%v)", editsPath, err)
 	}
 
-	// The configured editor origin keeps working, with CORS scoped to it.
-	rec := probe{path: "/assets", origin: "https://hdr.toys"}.do(srv)
-	if rec.Code != http.StatusOK || rec.Header().Get("Access-Control-Allow-Origin") != "https://hdr.toys" {
-		t.Fatalf("editor origin: status %d ACAO %q", rec.Code, rec.Header().Get("Access-Control-Allow-Origin"))
-	}
-	if !strings.Contains(strings.Join(rec.Header().Values("Vary"), ","), "Origin") {
-		t.Fatalf("editor origin response lacks Vary: Origin")
-	}
-	rec = probe{method: http.MethodPost, path: "/ops", origin: "https://hdr.toys", ctype: "application/json", body: op}.do(srv)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("editor origin POST /ops: status %d body %s", rec.Code, rec.Body.String())
+	// The configured editor origin (and its www.hdr.toys redirect target) keeps working, with CORS scoped to it.
+	for _, editorOrigin := range []string{"https://hdr.toys", "https://www.hdr.toys"} {
+		rec := probe{path: "/assets", origin: editorOrigin}.do(srv)
+		if rec.Code != http.StatusOK || rec.Header().Get("Access-Control-Allow-Origin") != editorOrigin {
+			t.Fatalf("editor origin %q: status %d ACAO %q", editorOrigin, rec.Code, rec.Header().Get("Access-Control-Allow-Origin"))
+		}
+		if !strings.Contains(strings.Join(rec.Header().Values("Vary"), ","), "Origin") {
+			t.Fatalf("editor origin %q response lacks Vary: Origin", editorOrigin)
+		}
+		rec = probe{method: http.MethodPost, path: "/ops", origin: editorOrigin, ctype: "application/json", body: op}.do(srv)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("editor origin %q POST /ops: status %d body %s", editorOrigin, rec.Code, rec.Body.String())
+		}
 	}
 	// Non-browser clients send no Origin and are unaffected, with no CORS grant.
-	rec = probe{path: "/assets"}.do(srv)
+	rec := probe{path: "/assets"}.do(srv)
 	if rec.Code != http.StatusOK || rec.Header().Get("Access-Control-Allow-Origin") != "" {
 		t.Fatalf("no-Origin request: status %d ACAO %q", rec.Code, rec.Header().Get("Access-Control-Allow-Origin"))
 	}
