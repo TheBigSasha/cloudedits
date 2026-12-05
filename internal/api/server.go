@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,6 +22,7 @@ import (
 	"github.com/thebigsasha/cloudedits/internal/handoff"
 	"github.com/thebigsasha/cloudedits/internal/hlc"
 	"github.com/thebigsasha/cloudedits/internal/index"
+	"github.com/thebigsasha/cloudedits/internal/safefile"
 	"github.com/thebigsasha/cloudedits/internal/sidecar"
 	"github.com/thebigsasha/cloudedits/internal/thumb"
 )
@@ -711,11 +713,23 @@ func (s *Server) handleAssetBlob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tier := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("tier")))
-	if tier == "" || tier == "original" {
-		s.serveOriginal(w, r, asset)
+	// Every tier reads the source photo: confirm it is still the regular
+	// file inside its folder that was indexed, not a link swapped in since.
+	src, info, err := openSource(asset)
+	if errors.Is(err, os.ErrNotExist) {
+		writeError(w, http.StatusNotFound, "source file missing")
 		return
 	}
+	if err != nil {
+		writeError(w, http.StatusNotFound, "source file is not a regular file inside its library folder")
+		return
+	}
+	tier := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("tier")))
+	if tier == "" || tier == "original" {
+		s.serveOriginal(w, r, asset, src, info)
+		return
+	}
+	_ = src.Close()
 
 	editThumbPath, _ := sidecar.EditThumbnailPath(asset.SidecarRoot, asset.RelPath)
 	res, err := s.thumbs.Resolve(r.Context(), asset.AbsPath, asset.SourceRevision, editThumbPath, tier)
@@ -727,8 +741,10 @@ func (s *Server) handleAssetBlob(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		// Fall back cleanly to original stream if thumbnail extraction is unsupported for an exotic format.
 		if tier == "t2" || tier == "preview" {
-			s.serveOriginal(w, r, asset)
-			return
+			if src, info, err := openSource(asset); err == nil {
+				s.serveOriginal(w, r, asset, src, info)
+				return
+			}
 		}
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
 		return
@@ -750,7 +766,17 @@ func (s *Server) handleAssetBlob(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(res.Data)
 }
 
-func (s *Server) serveOriginal(w http.ResponseWriter, r *http.Request, asset *index.Asset) {
+// openSource opens an asset's photo strictly inside its library folder.
+func openSource(asset *index.Asset) (*os.File, os.FileInfo, error) {
+	if asset.FolderRoot == "" {
+		return nil, nil, os.ErrNotExist
+	}
+	return safefile.OpenRegularInRoot(asset.FolderRoot, filepath.FromSlash(asset.RelPath))
+}
+
+// serveOriginal streams src (opened by openSource) and closes it.
+func (s *Server) serveOriginal(w http.ResponseWriter, r *http.Request, asset *index.Asset, src *os.File, info os.FileInfo) {
+	defer func() { _ = src.Close() }()
 	select {
 	case s.streamSem <- struct{}{}:
 		defer func() { <-s.streamSem }()
@@ -759,23 +785,6 @@ func (s *Server) serveOriginal(w http.ResponseWriter, r *http.Request, asset *in
 	case <-time.After(1500 * time.Millisecond):
 		w.Header().Set("Retry-After", "1")
 		writeError(w, http.StatusTooManyRequests, "stream capacity saturated")
-		return
-	}
-
-	f, err := os.Open(asset.AbsPath)
-	if errors.Is(err, os.ErrNotExist) {
-		writeError(w, http.StatusNotFound, "source file missing")
-		return
-	}
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	defer func() { _ = f.Close() }()
-
-	info, err := f.Stat()
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 
@@ -792,7 +801,7 @@ func (s *Server) serveOriginal(w http.ResponseWriter, r *http.Request, asset *in
 	w.Header().Set("X-HDRT-Tier-Source", "original")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`inline; filename=%q`, asset.Name))
 
-	rs := s.wrapStream(r.Context(), f)
+	rs := s.wrapStream(r.Context(), src)
 	http.ServeContent(w, r, asset.Name, info.ModTime().UTC(), rs)
 }
 
