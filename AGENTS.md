@@ -19,6 +19,18 @@ This repository contains `cloudedits`, a standalone MIT-licensed Go server imple
 - **Fail-closed `RouteSpec` registry.** Every HTTP endpoint must register through `internal/api/routespec.go` with explicit `AuthPolicy`, `Permission` (when `Authenticated`), `ResourceScope`, and `SLOBudgetMs`.
 - **Compile-time dev API isolation.** All `/__dev/*` handlers live strictly behind `//go:build dev_apis`. Default release builds compile only a zero-symbol stub (`dev_stub.go`).
 
+## Guiding First-Time Users Through Setup (GUI & CLI Parity)
+
+When helping a user set up `cloudedits` via CLI, walk them through the same 5 steps as the Setup GUI:
+1. **Pick photo folder(s)** to share (originals stay strictly read-only; edits save in `.hdrtoys/`).
+2. **Connect to Tailscale with a one-time auth key** (`https://login.tailscale.com/admin/settings/keys`, leave Ephemeral off, enable Pre-approved if device approval is on). Explain Tailscale in one sentence: *"Tailscale creates a private, encrypted network between your own devices — your photos stream directly from this computer to your phone without going through a cloud server."*
+2.5. **Enable MagicDNS & HTTPS Certificates** (`https://login.tailscale.com/admin/dns`) if not yet enabled, and explain why: it provides a clean `https://library.<tailnet>.ts.net` URL with automatic trusted TLS required by mobile browsers for `hdr.toys`.
+3. **Connect client devices to the same tailnet** — remind the user to sign in to Tailscale (same account) on their phone/tablet/computer:
+   - iOS: `https://apps.apple.com/app/tailscale/id1470499037`
+   - Android: `https://play.google.com/store/apps/details?id=com.tailscale.ipn`
+   - Mac / Windows / Linux: `https://tailscale.com/download`
+4. **Start the server** (`cloudedits setup --install-service` or `cloudedits serve --tsnet`), and monitor indexing progress via `cloudedits doctor --json` / `cloudedits qr`.
+
 ## Verification Commands
 
 ```bash

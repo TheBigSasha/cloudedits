@@ -23,13 +23,54 @@ import (
 // files and their .hdrtoys/**/*.edits sidecars, and pruning deleted entries.
 // A folder that cannot be scanned does not stop the others; their errors are
 // returned joined.
+// countMediaFiles performs a fast directory-only walk to estimate the total
+// number of supported media files across folders so the UI can show a
+// determinate indexing progress bar immediately.
+func countMediaFiles(ctx context.Context, folders []config.FolderConfig) int {
+	total := 0
+	for _, f := range folders {
+		if ctx.Err() != nil {
+			return total
+		}
+		_ = filepath.WalkDir(f.Path, func(p string, d fs.DirEntry, walkErr error) error {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if walkErr != nil {
+				return nil //nolint:nilerr // unreadable sub-entries must not abort pre-count
+			}
+			if p == f.Path {
+				return nil
+			}
+			name := d.Name()
+			if d.IsDir() {
+				if formats.ShouldSkipName(name) {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if isSupported(name) {
+				total++
+			}
+			return nil
+		})
+	}
+	return total
+}
+
 func (idx *Index) ScanAll(ctx context.Context) error {
 	obs := idx.scanObserver()
 	if obs.OnStart != nil {
 		obs.OnStart()
 	}
+	folders := idx.Folders()
+	if obs.OnTotal != nil {
+		if total := countMediaFiles(ctx, folders); total > 0 {
+			obs.OnTotal(total)
+		}
+	}
 	var errs []error
-	for _, f := range idx.Folders() {
+	for _, f := range folders {
 		if err := idx.ScanFolder(ctx, f); err != nil {
 			if ctx.Err() != nil {
 				if obs.OnFinish != nil {

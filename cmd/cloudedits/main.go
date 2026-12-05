@@ -285,6 +285,24 @@ func cmdSetup(args []string) int {
 		human = append(human, "Start the server with: "+strings.Join(res["serveCommand"].([]string), " "),
 			"or keep it running with: cloudedits service install")
 	}
+	res["guidance"] = map[string]any{
+		"tailscaleExplainer": "Tailscale creates a private, encrypted network between your own devices — your photos stream directly from this computer to your phone without going through a cloud server.",
+		"authKeysUrl":        "https://login.tailscale.com/admin/settings/keys",
+		"dnsAndHttpsUrl":     "https://login.tailscale.com/admin/dns",
+		"dnsAndHttpsWhy":     "Enabling MagicDNS and HTTPS Certificates gives your library a clean https://<name>.<tailnet>.ts.net URL with automatic trusted TLS required by mobile browsers.",
+		"clientReminder":     "Connect this host and every phone/tablet/computer you edit from to the same Tailscale account.",
+		"clientApps": map[string]string{
+			"ios":     "https://apps.apple.com/app/tailscale/id1470499037",
+			"android": "https://play.google.com/store/apps/details?id=com.tailscale.ipn",
+			"desktop": "https://tailscale.com/download",
+		},
+	}
+	human = append(human,
+		"Tailscale client apps (sign in with the same account on your phone & computers):",
+		"  iOS:     https://apps.apple.com/app/tailscale/id1470499037",
+		"  Android: https://play.google.com/store/apps/details?id=com.tailscale.ipn",
+		"  Desktop: https://tailscale.com/download",
+	)
 	emitOutput(*jsonOut, res, strings.Join(human, "\n"))
 	return code
 }
@@ -1252,6 +1270,8 @@ func (g *guiState) Server(ctx context.Context) setupui.ServerState {
 	out.LoadedFolders = live.LoadedFolders
 	if live.Running {
 		out.Scanning = live.Scanning
+		out.ScanTotal = live.ScanTotal
+		out.ScanProcessed = live.ScanProcessed
 	}
 	if live.Running && live.State == runstate.StateServing {
 		n := live.IndexedAssets
@@ -1270,6 +1290,23 @@ func (g *guiState) Server(ctx context.Context) setupui.ServerState {
 		out.MagicDNS = &setupui.Check{OK: live.MagicDNS.OK, Detail: live.MagicDNS.Detail}
 	}
 	return out
+}
+
+// Enroll joins the tailnet with authKey and checks HTTPS readiness without
+// installing/starting the background service yet (step-by-step onboarding).
+func (g *guiState) Enroll(ctx context.Context, authKey string, phase func(setupui.Phase)) (setupui.ConnectResult, error) {
+	var res setupui.ConnectResult
+	if authKey != "" {
+		phase(setupui.PhaseJoining)
+		enrolled, err := enrollNode(ctx, g.GetConfig(), authKey)
+		if err != nil {
+			return res, err
+		}
+		if !enrolled.HTTPSEnabled {
+			res.ActionRequired = actionEnableHTTPS
+		}
+	}
+	return res, nil
 }
 
 // Connect joins the tailnet with authKey through the same enrolment path as

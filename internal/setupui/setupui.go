@@ -39,6 +39,10 @@ type ServerState struct {
 	Indexed *int   `json:"indexed,omitempty"`
 	// Scanning is true while the running server is scanning photo folders.
 	Scanning bool `json:"scanning,omitempty"`
+	// ScanTotal is the total number of media files discovered for the active scan.
+	ScanTotal int `json:"scanTotal,omitempty"`
+	// ScanProcessed is the number of media files indexed so far in the active scan.
+	ScanProcessed int `json:"scanProcessed,omitempty"`
 	// LastScanError records the most recent scan error reported by the server.
 	LastScanError string `json:"lastScanError,omitempty"`
 	// LoadedFolders records the folder paths currently loaded by the running
@@ -92,6 +96,13 @@ type StateProvider interface {
 	// ConfigChanged is called after the wizard saved a config change, so a
 	// running service can pick it up.
 	ConfigChanged(ctx context.Context)
+}
+
+// Enroller is optionally implemented by a StateProvider to support enrolling
+// the Tailscale node without immediately starting the background service (used
+// by the step-by-step onboarding flow).
+type Enroller interface {
+	Enroll(ctx context.Context, authKey string, phase func(Phase)) (ConnectResult, error)
 }
 
 // connectTimeout bounds one connect job: joining the tailnet plus starting
@@ -218,7 +229,8 @@ func newMux(sp StateProvider) *http.ServeMux {
 
 	mux.HandleFunc("POST /api/connect", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			AuthKey string `json:"authKey"`
+			AuthKey    string `json:"authKey"`
+			EnrollOnly bool   `json:"enrollOnly"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
@@ -254,7 +266,20 @@ func newMux(sp StateProvider) *http.ServeMux {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), connectTimeout)
 			defer cancel()
-			res, err := sp.Connect(ctx, key, func(p Phase) { job.set(func() { job.Phase = p }) })
+			phaseFn := func(p Phase) { job.set(func() { job.Phase = p }) }
+			var (
+				res ConnectResult
+				err error
+			)
+			if req.EnrollOnly {
+				if enroller, ok := sp.(Enroller); ok {
+					res, err = enroller.Enroll(ctx, key, phaseFn)
+				} else {
+					res, err = sp.Connect(ctx, key, phaseFn)
+				}
+			} else {
+				res, err = sp.Connect(ctx, key, phaseFn)
+			}
 			job.set(func() {
 				job.running = false
 				if err != nil {

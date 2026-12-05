@@ -125,6 +125,10 @@ type Status struct {
 	IndexedAssets int `json:"indexedAssets"`
 	// Scanning is true while a background scan is running.
 	Scanning bool `json:"scanning,omitempty"`
+	// ScanTotal is the total number of media files discovered for the active scan (0 while discovering).
+	ScanTotal int `json:"scanTotal,omitempty"`
+	// ScanProcessed is the number of media files indexed so far in the active scan.
+	ScanProcessed int `json:"scanProcessed,omitempty"`
 	// LastScanError records the most recent scan failure, cleared when a
 	// subsequent ScanAll completes without error.
 	LastScanError string `json:"lastScanError,omitempty"`

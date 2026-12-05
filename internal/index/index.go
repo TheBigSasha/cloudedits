@@ -181,6 +181,7 @@ type ChangesFeed struct {
 // ScanObserver receives live scan progress without holding index write locks.
 type ScanObserver struct {
 	OnStart    func()
+	OnTotal    func(total int)
 	OnProgress func(indexed int)
 	OnFinish   func(indexed int, err error)
 }

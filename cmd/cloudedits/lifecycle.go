@@ -306,12 +306,22 @@ func bindStatusScanObserver(idx *index.Index, status *statusReporter) {
 		OnStart: func() {
 			status.update(func(st *runstate.Status) {
 				st.Scanning = true
+				st.ScanTotal = 0
+				st.ScanProcessed = 0
+			})
+		},
+		OnTotal: func(total int) {
+			status.update(func(st *runstate.Status) {
+				if total >= 0 {
+					st.ScanTotal = total
+				}
 			})
 		},
 		OnProgress: func(indexed int) {
 			status.update(func(st *runstate.Status) {
 				if indexed >= 0 {
 					st.IndexedAssets = indexed
+					st.ScanProcessed = indexed
 				}
 			})
 		},
@@ -320,6 +330,7 @@ func bindStatusScanObserver(idx *index.Index, status *statusReporter) {
 				st.Scanning = false
 				if indexed >= 0 {
 					st.IndexedAssets = indexed
+					st.ScanProcessed = indexed
 				}
 				if scanErr != nil {
 					if !errors.Is(scanErr, context.Canceled) {

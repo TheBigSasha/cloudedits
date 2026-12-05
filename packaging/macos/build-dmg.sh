@@ -92,7 +92,14 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$WORK/cloudedits-universal" "$APP/Contents/MacOS/cloudedits"
 chmod 755 "$APP/Contents/MacOS/cloudedits"
 
-cp "$ROOT_DIR/packaging/macos/cloudedits-launcher.sh" "$APP/Contents/MacOS/cloudedits-launcher"
+echo "==> Compiling universal Cocoa launcher (provides macOS Dock icon + CLI passthrough)"
+clang -fobjc-arc -O2 -framework Cocoa \
+  -arch arm64 -arch x86_64 \
+  -o "$WORK/cloudedits-launcher" \
+  "$ROOT_DIR/packaging/macos/cloudedits-launcher.m"
+lipo -info "$WORK/cloudedits-launcher"
+
+cp "$WORK/cloudedits-launcher" "$APP/Contents/MacOS/cloudedits-launcher"
 chmod 755 "$APP/Contents/MacOS/cloudedits-launcher"
 
 cp "$WORK/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
