@@ -287,6 +287,8 @@ func cmdSetup(args []string) int {
 	}
 	res["guidance"] = map[string]any{
 		"tailscaleExplainer": "Tailscale creates a private, encrypted network between your own devices — your photos stream directly from this computer to your phone without going through a cloud server.",
+		"tailscaleVideoUrl":  "https://www.youtube.com/watch?v=TvB6HBcyKU4",
+		"tailscaleDocsUrl":   "https://tailscale.com/kb/1017/install",
 		"authKeysUrl":        "https://login.tailscale.com/admin/settings/keys",
 		"dnsAndHttpsUrl":     "https://login.tailscale.com/admin/dns",
 		"dnsAndHttpsWhy":     "Enabling MagicDNS and HTTPS Certificates gives your library a clean https://<name>.<tailnet>.ts.net URL with automatic trusted TLS required by mobile browsers.",
@@ -298,6 +300,7 @@ func cmdSetup(args []string) int {
 		},
 	}
 	human = append(human,
+		"New to Tailscale? Video: https://www.youtube.com/watch?v=TvB6HBcyKU4 | Docs: https://tailscale.com/kb/1017/install",
 		"Tailscale client apps (sign in with the same account on your phone & computers):",
 		"  iOS:     https://apps.apple.com/app/tailscale/id1470499037",
 		"  Android: https://play.google.com/store/apps/details?id=com.tailscale.ipn",

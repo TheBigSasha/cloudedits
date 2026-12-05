@@ -23,7 +23,7 @@ This repository contains `cloudedits`, a standalone MIT-licensed Go server imple
 
 When helping a user set up `cloudedits` via CLI, walk them through the same 5 steps as the Setup GUI:
 1. **Pick photo folder(s)** to share (originals stay strictly read-only; edits save in `.hdrtoys/`).
-2. **Connect to Tailscale with a one-time auth key** (`https://login.tailscale.com/admin/settings/keys`, leave Ephemeral off, enable Pre-approved if device approval is on). Explain Tailscale in one sentence: *"Tailscale creates a private, encrypted network between your own devices — your photos stream directly from this computer to your phone without going through a cloud server."*
+2. **Connect to Tailscale with a one-time auth key** (`https://login.tailscale.com/admin/settings/keys`, leave Ephemeral off, enable Pre-approved if device approval is on). Explain Tailscale in one sentence: *"Tailscale creates a private, encrypted network between your own devices — your photos stream directly from this computer to your phone without going through a cloud server."* Share the intro video (`https://www.youtube.com/watch?v=TvB6HBcyKU4`) and official Tailscale docs (`https://tailscale.com/kb/1017/install`) for users who want to learn more.
 2.5. **Enable MagicDNS & HTTPS Certificates** (`https://login.tailscale.com/admin/dns`) if not yet enabled, and explain why: it provides a clean `https://library.<tailnet>.ts.net` URL with automatic trusted TLS required by mobile browsers for `hdr.toys`.
 3. **Connect client devices to the same tailnet** — remind the user to sign in to Tailscale (same account) on their phone/tablet/computer:
    - iOS: `https://apps.apple.com/app/tailscale/id1470499037`
