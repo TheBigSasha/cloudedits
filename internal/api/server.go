@@ -801,6 +801,11 @@ func (s *Server) serveOriginal(w http.ResponseWriter, r *http.Request, asset *in
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("Content-Encoding", "identity")
 	w.Header().Set("Accept-Ranges", "bytes")
+	// ServeContent leaves Content-Length off a full response whenever
+	// Content-Encoding is set, and clients then see a chunked body of unknown
+	// size (no download progress). Range, conditional and error replies
+	// overwrite or drop this themselves.
+	w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
 	w.Header().Set("ETag", etag)
 	w.Header().Set("X-HDRT-Source-Revision", asset.SourceRevision)
 	w.Header().Set("X-HDRT-Tier-Source", "original")

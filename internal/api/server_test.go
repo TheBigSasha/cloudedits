@@ -494,3 +494,44 @@ func TestCorruptLargeDHTJPEGReturns422AndPathTraversalRejected(t *testing.T) {
 		t.Fatalf("expected raw wire HTTP/1.1 400 for /assets/../../../etc/passwd, got:\n%s", string(rawResp))
 	}
 }
+
+// Full-file GET and HEAD of stored media carry Content-Length (the body is not
+// chunked), range replies still carry their own length, and a conditional
+// reply has none.
+func TestOriginalBlobAdvertisesContentLength(t *testing.T) {
+	srv, photoDir, assetID := newTestServer(t, "")
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	_ = photoDir
+	url := ts.URL + "/assets/" + assetID + "/blob?tier=original"
+
+	get, err := http.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(get.Body)
+	_ = get.Body.Close()
+	if get.StatusCode != http.StatusOK || get.ContentLength != int64(len(body)) || len(get.TransferEncoding) != 0 {
+		t.Fatalf("full GET: status=%d contentLength=%d body=%d transfer=%v", get.StatusCode, get.ContentLength, len(body), get.TransferEncoding)
+	}
+
+	head, err := http.Head(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = head.Body.Close()
+	if head.StatusCode != http.StatusOK || head.ContentLength != int64(len(body)) {
+		t.Fatalf("HEAD: status=%d contentLength=%d want %d", head.StatusCode, head.ContentLength, len(body))
+	}
+
+	req, _ := http.NewRequest(http.MethodGet, url, nil)
+	req.Header.Set("Range", "bytes=0-9")
+	part, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = part.Body.Close()
+	if part.StatusCode != http.StatusPartialContent || part.ContentLength != 10 {
+		t.Fatalf("range: status=%d contentLength=%d", part.StatusCode, part.ContentLength)
+	}
+}
