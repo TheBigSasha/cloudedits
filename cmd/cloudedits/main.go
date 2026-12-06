@@ -176,7 +176,18 @@ func cmdPIN(args []string) int {
 	if action == "" {
 		action = "status"
 	}
-	const usage = "usage: cloudedits pin [set | clear | status] (set reads the PIN from stdin)"
+	const usage = "usage: cloudedits pin [--data-dir DIR] [set | clear | status] (set reads the PIN from stdin)"
+	// Go's flag package stops at the first positional argument, so a flag written after one
+	// (`pin clear extra --data-dir DIR`) is left in rest, unparsed, and the command would run
+	// against the default data directory. Refuse before touching any config.
+	for _, a := range rest {
+		if strings.HasPrefix(a, "-") {
+			return failOut(*jsonOut, exitUsage, "flags go before the action ("+a+" was not applied): "+usage, nil)
+		}
+	}
+	if action != "set" && len(rest) > 0 {
+		return failOut(*jsonOut, exitUsage, usage, nil)
+	}
 	cfg, err := config.Load(*dataDir)
 	if err != nil {
 		return failOut(*jsonOut, exitStorage, "load config failed", err)
