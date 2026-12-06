@@ -539,12 +539,17 @@ func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusOK, map[string]any{
+	body := map[string]any{
 		"token":       sess.Token,
 		"subject":     sess.Principal.Subject,
 		"expiresAt":   sess.ExpiresAt.Format(time.RFC3339),
 		"permissions": perms,
-	})
+	}
+	if sess.RefreshToken != "" {
+		body["refreshToken"] = sess.RefreshToken
+		body["refreshExpiresAt"] = sess.RefreshExpiresAt.Format(time.RFC3339)
+	}
+	writeJSON(w, http.StatusOK, body)
 }
 
 func parseFilter(r *http.Request) index.Filter {

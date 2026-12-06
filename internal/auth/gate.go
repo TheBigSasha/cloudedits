@@ -1,10 +1,14 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 )
@@ -112,6 +116,11 @@ type Session struct {
 	Token     string
 	ExpiresAt time.Time
 	Principal *Principal
+	// RefreshToken renews the session without the PIN (POST /auth/session
+	// with {"refreshToken": ...}); it is single use and replaced on every
+	// renewal. Empty for sessions opened with the operator's static token.
+	RefreshToken     string
+	RefreshExpiresAt time.Time
 }
 
 // Exchange handles POST /auth/session. The static token opens a session
@@ -122,15 +131,24 @@ func (g *Gate) Exchange(r *http.Request) (Session, error) {
 	if g.isStaticToken(ExtractBearer(r)) {
 		return g.issue(OwnerPrincipal("token:default")), nil
 	}
+	if r.Body != nil {
+		r.Body = http.MaxBytesReader(nil, r.Body, maxExchangeBodyBytes)
+	}
+	if rt := refreshTokenFrom(r); rt != "" {
+		// A renewal needs no peer identity and no PIN: the credential was
+		// issued to someone who passed both, and any PIN change revokes it.
+		p, ok := g.sessions.RedeemRefresh(rt)
+		if !ok {
+			return Session{}, ErrUnauthorized
+		}
+		return g.issueWithRefresh(p), nil
+	}
 	who, ok := g.session(r)
 	if !ok && !g.identity.RequireToken {
 		who = g.ambient(r)
 	}
 	if who == nil {
 		return Session{}, ErrUnauthorized
-	}
-	if r.Body != nil {
-		r.Body = http.MaxBytesReader(nil, r.Body, maxExchangeBodyBytes)
 	}
 	p, err := g.Provider().Unlock(r, who)
 	if err != nil {
@@ -140,7 +158,33 @@ func (g *Gate) Exchange(r *http.Request) (Session, error) {
 		}
 		return Session{}, ErrUnauthorized
 	}
-	return g.issue(p), nil
+	return g.issueWithRefresh(p), nil
+}
+
+func (g *Gate) issueWithRefresh(p *Principal) Session {
+	s := g.issue(p)
+	s.RefreshToken, s.RefreshExpiresAt = g.sessions.IssueRefresh(p)
+	return s
+}
+
+// refreshTokenFrom reads {"refreshToken": "rtk_..."} from the body without
+// consuming it for the provider: the body is buffered and restored.
+func refreshTokenFrom(r *http.Request) string {
+	if r.Body == nil {
+		return ""
+	}
+	raw, err := io.ReadAll(r.Body)
+	r.Body = io.NopCloser(bytes.NewReader(raw))
+	if err != nil || len(raw) == 0 {
+		return ""
+	}
+	var body struct {
+		RefreshToken string `json:"refreshToken"`
+	}
+	if json.Unmarshal(raw, &body) != nil || !strings.HasPrefix(body.RefreshToken, "rtk_") {
+		return ""
+	}
+	return body.RefreshToken
 }
 
 // Describe returns the capabilities auth descriptor.

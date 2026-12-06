@@ -31,12 +31,12 @@ const (
 	pinClientWindow   = time.Minute
 	pinBaseLockout    = time.Minute
 	pinMaxLockout     = time.Hour
-	// Across all clients: at most pinGlobalFailures wrong PINs within
-	// pinGlobalWindow, so spreading guesses over many addresses buys nothing.
-	// 30 per 15 minutes bounds an attacker to 2,880 guesses a day: a 4-digit
-	// PIN survives about 1.7 days on average, a 6-digit one about half a year.
-	pinGlobalFailures = 30
-	pinGlobalWindow   = 15 * time.Minute
+	// Per client as well: at most pinBudgetFailures wrong PINs within
+	// pinBudgetWindow, on top of the lockout ladder. One address is bounded to
+	// 2,880 guesses a day; other addresses keep their own budget, so a noisy or
+	// hostile peer cannot lock the owner out of their own library.
+	pinBudgetFailures = 30
+	pinBudgetWindow   = 15 * time.Minute
 	// pinMaxTrackedClients bounds the per-client table; beyond it new
 	// clients are refused until entries age out.
 	pinMaxTrackedClients = 1024
@@ -159,7 +159,14 @@ func (p *pinProvider) Unlock(r *http.Request, who *Principal) (*Principal, error
 	return who, nil
 }
 
-// clientKey reduces a remote address to its host, so reconnecting from a new
+// clientKey reduces a remote address to its host. The address is the TCP peer
+// the server accepted: under --tsnet that is the tailnet peer's own IP (the
+// tailscale node authenticated it), on --listen it is the socket peer. It is
+// never read from X-Forwarded-For or any other header, which any client can
+// set; requests carrying forwarding headers are not trusted callers and cannot
+// reach the PIN prompt at all. Behind a local reverse proxy every caller
+// shares the proxy's address, so they share one budget, which fails closed.
+// It also reduces so reconnecting from a new
 // source port does not reset the count.
 func clientKey(remoteAddr string) string {
 	if h, _, err := net.SplitHostPort(strings.TrimSpace(remoteAddr)); err == nil && h != "" {
@@ -179,11 +186,11 @@ type pinLimiter struct {
 	mu      sync.Mutex
 	now     func() time.Time
 	clients map[string]*pinClient
-	global  []time.Time
 }
 
 type pinClient struct {
 	failures    []time.Time
+	budget      []time.Time
 	lockouts    int
 	lockedUntil time.Time
 }
@@ -197,15 +204,17 @@ func (l *pinLimiter) reserve(key string) (bool, time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now()
-	l.global = keepAfter(l.global, now.Add(-pinGlobalWindow))
 	l.pruneLocked(now)
 
 	c := l.clients[key]
 	if c != nil && now.Before(c.lockedUntil) {
 		return false, c.lockedUntil.Sub(now)
 	}
-	if len(l.global) >= pinGlobalFailures {
-		return false, l.global[0].Add(pinGlobalWindow).Sub(now)
+	if c != nil {
+		c.budget = keepAfter(c.budget, now.Add(-pinBudgetWindow))
+		if len(c.budget) >= pinBudgetFailures {
+			return false, c.budget[0].Add(pinBudgetWindow).Sub(now)
+		}
 	}
 	if c == nil {
 		if len(l.clients) >= pinMaxTrackedClients {
@@ -215,7 +224,7 @@ func (l *pinLimiter) reserve(key string) (bool, time.Duration) {
 		l.clients[key] = c
 	}
 	c.failures = append(keepAfter(c.failures, now.Add(-pinClientWindow)), now)
-	l.global = append(l.global, now)
+	c.budget = append(c.budget, now)
 	if len(c.failures) >= pinClientFailures {
 		c.lockedUntil = now.Add(min(pinBaseLockout<<min(c.lockouts, 6), pinMaxLockout))
 		c.lockouts++
@@ -229,9 +238,6 @@ func (l *pinLimiter) succeeded(key string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	delete(l.clients, key)
-	if n := len(l.global); n > 0 {
-		l.global = l.global[:n-1]
-	}
 }
 
 // pruneLocked drops clients with no recent failures whose escalation has
@@ -240,7 +246,8 @@ func (l *pinLimiter) succeeded(key string) {
 func (l *pinLimiter) pruneLocked(now time.Time) {
 	for key, c := range l.clients {
 		c.failures = keepAfter(c.failures, now.Add(-pinClientWindow))
-		if len(c.failures) == 0 && !now.Before(c.lockedUntil.Add(pinMaxLockout)) {
+		c.budget = keepAfter(c.budget, now.Add(-pinBudgetWindow))
+		if len(c.failures) == 0 && len(c.budget) == 0 && !now.Before(c.lockedUntil.Add(pinMaxLockout)) {
 			delete(l.clients, key)
 		}
 	}

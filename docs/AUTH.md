@@ -142,10 +142,17 @@ cannot register an assertion consumer route.
   the attempt and clears the client's history.
 - Per client address: 5 wrong PINs within a minute lock that address out for
   1 minute. Each further lockout doubles, up to 1 hour.
-- All clients together: 30 wrong PINs per 15 minutes. That is at most 2,880
-  guesses a day, so a 4-digit PIN lasts about 1.7 days on average against a
-  determined attacker who is already on the owner's tailnet. A 6-digit PIN
-  lasts about half a year.
+- Per client address, as well: 30 wrong PINs per 15 minutes. That is at most
+  2,880 guesses a day from one address, so a 4-digit PIN lasts about 1.7 days
+  on average against a determined attacker who is already on the owner's
+  tailnet. A 6-digit PIN lasts about half a year. Addresses do not share a
+  budget: one peer's failures never lock another out.
+- "Client address" is the TCP peer the server accepted: the tailnet peer's own
+  IP under `--tsnet`, the socket peer under `--listen`. It is never read from
+  `X-Forwarded-For` or any other header. A request carrying forwarding headers
+  is not a trusted caller and cannot reach the PIN prompt. Behind a local
+  reverse proxy every caller shares the proxy's address, so they share one
+  budget (fails closed).
 - The PIN is read only from the JSON body. It is never accepted in a URL or a
   header, never logged, and stored only as a salted PBKDF2-HMAC-SHA256 digest
   (100,000 rounds). A 4-6 digit PIN can be recovered from its digest offline in
@@ -156,9 +163,6 @@ cannot register an assertion consumer route.
 These fit the provider interface above without new routes or handler
 branches, and are left for follow-up changes:
 
-- Sliding session renewal: `POST /auth/session` with a live session bearer
-  re-issues it up to an absolute cap, so a PIN library does not re-prompt
-  every 30 minutes. Today a session lasts 30 minutes from issue.
 - Roles: a principal carries a role (viewer, editor, admin) that the
   authorizer maps to permissions, and `GET /capabilities` returns the
   caller's permissions instead of the owner set.
@@ -200,6 +204,12 @@ Reviewed with no change needed:
     header and held only in memory.
   - They live for 30 minutes, at most 4,096 can be live at once, and all of
     them are revoked when the provider changes.
+  - Renewal: a successful unlock also returns `refreshToken` (192+ bit,
+    `rtk_` prefix, 90-day sliding lifetime). `POST /auth/session` with
+    `{"refreshToken": "..."}` returns a new session and a new refresh token
+    with no PIN and no peer identity; the old refresh token is consumed. Setting,
+    changing or clearing the PIN revokes refresh tokens with the sessions.
+    Both live in server memory, so a server restart asks for the PIN again.
   - Query-string credentials are rejected.
 - **Paths.** Traversal (`..`, `%5c`, NUL) is refused before routing. Sidecars
   are written through `os.Root`.

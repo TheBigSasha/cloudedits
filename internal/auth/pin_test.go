@@ -1,7 +1,6 @@
 package auth
 
 import (
-	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -57,43 +56,52 @@ func TestPINLimiterEscalatesAndBoundsGlobally(t *testing.T) {
 	l := newPINLimiter(func() time.Time { return now })
 
 	for i := 0; i < pinClientFailures; i++ {
-		if ok, _ := l.reserve("100.64.0.2"); !ok {
+		if ok, _ := l.reserve("192.0.2.2"); !ok {
 			t.Fatalf("attempt %d refused", i)
 		}
 	}
-	if ok, retry := l.reserve("100.64.0.2"); ok || retry != pinBaseLockout {
+	if ok, retry := l.reserve("192.0.2.2"); ok || retry != pinBaseLockout {
 		t.Fatalf("first lockout: ok=%v retry=%v want %v", ok, retry, pinBaseLockout)
 	}
-	if ok, _ := l.reserve("100.64.0.9"); !ok {
+	if ok, _ := l.reserve("203.0.113.9"); !ok {
 		t.Fatal("another client was locked out")
 	}
 
 	// The second lockout doubles.
 	now = now.Add(pinBaseLockout)
 	for i := 0; i < pinClientFailures; i++ {
-		if ok, _ := l.reserve("100.64.0.2"); !ok {
+		if ok, _ := l.reserve("192.0.2.2"); !ok {
 			t.Fatalf("after first lockout, attempt %d refused", i)
 		}
 	}
-	if ok, retry := l.reserve("100.64.0.2"); ok || retry != 2*pinBaseLockout {
+	if ok, retry := l.reserve("192.0.2.2"); ok || retry != 2*pinBaseLockout {
 		t.Fatalf("second lockout: ok=%v retry=%v want %v", ok, retry, 2*pinBaseLockout)
 	}
 
 	// A correct PIN clears the client's history.
-	l.succeeded("100.64.0.2")
-	if ok, _ := l.reserve("100.64.0.2"); !ok {
+	l.succeeded("192.0.2.2")
+	if ok, _ := l.reserve("192.0.2.2"); !ok {
 		t.Fatal("client still locked after a correct PIN")
 	}
 
-	// Spreading guesses over many addresses hits the global budget.
-	fresh := newPINLimiter(func() time.Time { return now })
-	for i := 0; i < pinGlobalFailures; i++ {
-		if ok, _ := fresh.reserve(fmt.Sprintf("10.0.%d.%d", i/250, i%250)); !ok {
-			t.Fatalf("global attempt %d refused early", i)
-		}
+}
+
+// The wrong-attempt budget belongs to each address: one client spending its
+// budget must not stop another from entering the PIN.
+func TestPINBudgetIsPerAddress(t *testing.T) {
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	l := newPINLimiter(func() time.Time { return now })
+	for i := 0; i < pinBudgetFailures; i++ {
+		l.reserve("192.0.2.2")
+		// Spread over time so the lockout ladder never trips; only the budget can.
+		now = now.Add(pinClientWindow/pinClientFailures + time.Second)
+		l.clients["192.0.2.2"].lockedUntil = time.Time{}
 	}
-	if ok, retry := fresh.reserve("10.9.9.9"); ok || retry <= 0 || retry > pinGlobalWindow {
-		t.Fatalf("global budget: ok=%v retry=%v", ok, retry)
+	if ok, retry := l.reserve("192.0.2.2"); ok || retry <= 0 || retry > pinBudgetWindow {
+		t.Fatalf("budget not enforced for the spending client: ok=%v retry=%v", ok, retry)
+	}
+	if ok, _ := l.reserve("203.0.113.9"); !ok {
+		t.Fatal("another address was refused because of 192.0.2.2's budget")
 	}
 }
 
