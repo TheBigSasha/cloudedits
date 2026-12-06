@@ -5,6 +5,7 @@ package config
 import (
 	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -378,6 +379,14 @@ func (c *Config) SameAuth(other *Config) bool {
 	a, _ := json.Marshal([]any{c.AuthSpec().EffectiveMode(), strings.TrimSpace(c.PinHash), c.OIDC})
 	b, _ := json.Marshal([]any{other.AuthSpec().EffectiveMode(), strings.TrimSpace(other.PinHash), other.OIDC})
 	return bytes.Equal(a, b)
+}
+
+// AuthFingerprint is a digest of the access settings. Credentials issued under
+// one fingerprint are not honoured under another.
+func (c *Config) AuthFingerprint() string {
+	b, _ := json.Marshal([]any{c.AuthSpec().EffectiveMode(), strings.TrimSpace(c.PinHash), c.OIDC})
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
 }
 
 // SetPIN validates and stores a library PIN (as a salted hash) and selects

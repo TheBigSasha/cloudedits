@@ -2,7 +2,11 @@ package auth
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"sync"
 	"time"
 )
@@ -16,6 +20,11 @@ type SessionManager struct {
 	ttl      time.Duration
 	refTTL   time.Duration
 	now      func() time.Time
+	// storePath, when set, is where renewal credentials survive a restart.
+	// Only their SHA-256 digests are written, so the file cannot be replayed.
+	storePath string
+	// binding ties the file to the access settings that issued it.
+	binding string
 }
 
 // refreshRecord is a long-lived, single-use renewal credential. Redeeming one
@@ -116,6 +125,7 @@ func (sm *SessionManager) RevokeAll() {
 	sm.mu.Lock()
 	clear(sm.sessions)
 	clear(sm.refresh)
+	sm.saveLocked()
 	sm.mu.Unlock()
 }
 
@@ -144,7 +154,8 @@ func (sm *SessionManager) IssueRefresh(p *Principal) (token string, expiresAt ti
 			delete(sm.refresh, oldest)
 		}
 	}
-	sm.refresh[token] = refreshRecord{principal: p, expiresAt: expiresAt}
+	sm.refresh[refreshKey(token)] = refreshRecord{principal: p, expiresAt: expiresAt}
+	sm.saveLocked()
 	sm.mu.Unlock()
 	return token, expiresAt
 }
@@ -156,11 +167,99 @@ func (sm *SessionManager) RedeemRefresh(token string) (*Principal, bool) {
 		return nil, false
 	}
 	sm.mu.Lock()
-	rec, ok := sm.refresh[token]
-	delete(sm.refresh, token)
+	key := refreshKey(token)
+	rec, ok := sm.refresh[key]
+	delete(sm.refresh, key)
+	if ok {
+		sm.saveLocked()
+	}
 	sm.mu.Unlock()
 	if !ok || sm.now().UTC().After(rec.expiresAt) {
 		return nil, false
 	}
 	return rec.principal, true
+}
+
+// Renewal credentials are keyed by digest everywhere, in memory and on disk,
+// so the live map and the file have the same shape.
+func refreshKey(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+type storedFile struct {
+	Binding string                   `json:"binding"`
+	Tokens  map[string]storedRefresh `json:"tokens"`
+}
+
+type storedRefresh struct {
+	Subject   string          `json:"subject"`
+	Scopes    []Permission    `json:"scopes,omitempty"`
+	Libraries map[string]Role `json:"libraries,omitempty"`
+	ExpiresAt time.Time       `json:"expiresAt"`
+}
+
+// PersistRefreshTo makes renewal credentials survive a restart: it loads any
+// live ones from path and writes every later change back (mode 0600, atomic
+// rename). A missing or unreadable file starts empty rather than failing.
+//
+// binding names the access settings the credentials were issued under (a
+// digest of the provider and PIN hash). If the stored file was written under
+// different settings, as when the PIN changed while the server was stopped,
+// it is discarded.
+func (sm *SessionManager) PersistRefreshTo(path, binding string) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	sm.storePath = path
+	sm.binding = binding
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var file storedFile
+	if json.Unmarshal(raw, &file) != nil || file.Binding != binding {
+		return
+	}
+	stored := file.Tokens
+	now := sm.now().UTC()
+	for key, rec := range stored {
+		if now.After(rec.ExpiresAt) {
+			continue
+		}
+		p := &Principal{Subject: rec.Subject, Libraries: rec.Libraries, Scopes: map[Permission]bool{}}
+		for _, sc := range rec.Scopes {
+			p.Scopes[sc] = true
+		}
+		sm.refresh[key] = refreshRecord{principal: p, expiresAt: rec.ExpiresAt}
+	}
+}
+
+func (sm *SessionManager) saveLocked() {
+	if sm.storePath == "" {
+		return
+	}
+	out := make(map[string]storedRefresh, len(sm.refresh))
+	for key, rec := range sm.refresh {
+		sr := storedRefresh{Subject: rec.principal.Subject, Libraries: rec.principal.Libraries, ExpiresAt: rec.expiresAt}
+		for sc, on := range rec.principal.Scopes {
+			if on {
+				sr.Scopes = append(sr.Scopes, sc)
+			}
+		}
+		out[key] = sr
+	}
+	raw, err := json.Marshal(storedFile{Binding: sm.binding, Tokens: out})
+	if err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(sm.storePath), ".sessions-*")
+	if err != nil {
+		return
+	}
+	name := tmp.Name()
+	_, werr := tmp.Write(raw)
+	cerr := tmp.Close()
+	if werr != nil || cerr != nil || os.Chmod(name, 0o600) != nil || os.Rename(name, sm.storePath) != nil {
+		_ = os.Remove(name)
+	}
 }

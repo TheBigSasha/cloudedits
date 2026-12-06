@@ -598,7 +598,9 @@ func cmdServe(args []string) int {
 		return fail(exitUsage, "ERROR: %v", err)
 	}
 
-	gate := auth.NewGate(identity, auth.NewSessionManager(30*time.Minute), provider)
+	sessions := auth.NewSessionManager(30 * time.Minute)
+	sessions.PersistRefreshTo(filepath.Join(cfg.DataDir, "sessions.json"), cfg.AuthFingerprint())
+	gate := auth.NewGate(identity, sessions, provider)
 	apiSrv, err := api.New(api.Options{
 		LibraryID:      cfg.LibraryID,
 		LibraryName:    cfg.LibraryName,
