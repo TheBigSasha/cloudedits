@@ -151,6 +151,25 @@ cannot register an assertion consumer route.
   (100,000 rounds). A 4-6 digit PIN can be recovered from its digest offline in
   seconds, so `config.json` (mode 0600) is what protects it at rest.
 
+## Not in this change
+
+These fit the provider interface above without new routes or handler
+branches, and are left for follow-up changes:
+
+- Sliding session renewal: `POST /auth/session` with a live session bearer
+  re-issues it up to an absolute cap, so a PIN library does not re-prompt
+  every 30 minutes. Today a session lasts 30 minutes from issue.
+- Roles: a principal carries a role (viewer, editor, admin) that the
+  authorizer maps to permissions, and `GET /capabilities` returns the
+  caller's permissions instead of the owner set.
+- A structured error envelope for `POST /auth/session` failures
+  (`{"error": {"code", "message"}}`), keeping the flat `error` string for
+  older clients during the migration.
+- Short-lived, blob-scoped URL tokens for `GET /assets/{id}/blob` and
+  `/file`, so browsers can load protected thumbnails with plain `<img>`
+  requests and their HTTP cache.
+- `DELETE /auth/session` to end a session early.
+
 ## Security review (December 2026)
 
 Findings from a review of every route, CORS, path handling, the PIN gate,
