@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/thebigsasha/cloudedits/internal/auth"
 	"github.com/thebigsasha/cloudedits/internal/config"
 	"github.com/thebigsasha/cloudedits/internal/index"
 	"github.com/thebigsasha/cloudedits/internal/runstate"
@@ -493,6 +494,7 @@ func reloadConfigFoldersOnce(
 	dataDir string,
 	cliExtra []config.FolderConfig,
 	idx folderReloader,
+	applyAuth func(*config.Config),
 	status *statusReporter,
 	prev *configSnapshot,
 	logf func(string, ...any),
@@ -510,6 +512,9 @@ func reloadConfigFoldersOnce(
 			logf("config reload warning: %v", err)
 		}
 		return
+	}
+	if applyAuth != nil {
+		applyAuth(newCfg)
 	}
 	desired := mergeCLIExtraFolders(newCfg.Folders, cliExtra)
 	if foldersEqual(desired, idx.Folders()) {
@@ -539,17 +544,19 @@ func reloadConfigFoldersOnce(
 }
 
 // configReloadLoop polls config.json and applies live folder additions or
-// removals to the running index and status file.
+// removals to the running index and status file, and access provider changes
+// (a library PIN set, changed or cleared) to the running Gate.
 func configReloadLoop(
 	ctx context.Context,
 	dataDir string,
 	cliExtra []config.FolderConfig,
 	idx folderReloader,
+	applyAuth func(*config.Config),
 	status *statusReporter,
 	logf func(string, ...any),
 ) {
 	var prev configSnapshot
-	reloadConfigFoldersOnce(ctx, dataDir, cliExtra, idx, status, &prev, logf)
+	reloadConfigFoldersOnce(ctx, dataDir, cliExtra, idx, applyAuth, status, &prev, logf)
 	interval := configReloadInterval
 	if interval <= 0 {
 		interval = 2 * time.Second
@@ -561,7 +568,7 @@ func configReloadLoop(
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			reloadConfigFoldersOnce(ctx, dataDir, cliExtra, idx, status, &prev, logf)
+			reloadConfigFoldersOnce(ctx, dataDir, cliExtra, idx, applyAuth, status, &prev, logf)
 		}
 	}
 }
@@ -571,4 +578,26 @@ func openLogFile(path string) (*os.File, error) {
 		return nil, err
 	}
 	return os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+}
+
+// gateReloader returns the config-reload hook that keeps the running Gate's
+// access provider in step with config.json. A change builds the new provider
+// and swaps it in, which signs out every open session. A config that names an
+// unusable provider leaves the current one in place and says so: it never
+// falls back to a weaker provider.
+func gateReloader(gate *auth.Gate, initial *config.Config) func(*config.Config) {
+	applied := *initial
+	return func(next *config.Config) {
+		if next.SameAuth(&applied) {
+			return
+		}
+		p, err := auth.NewProvider(next.AuthSpec())
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "config reload: keeping access provider %q: %v\n", gate.Provider().Mode(), err)
+			return
+		}
+		gate.SetProvider(p)
+		applied = *next
+		fmt.Fprintf(os.Stderr, "access provider is now %q; open sessions were signed out\n", p.Mode())
+	}
 }

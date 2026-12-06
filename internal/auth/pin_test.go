@@ -1,6 +1,8 @@
 package auth
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -41,27 +43,90 @@ func TestHashAndVerifyPIN(t *testing.T) {
 	}
 }
 
-func TestPinRateLimiter(t *testing.T) {
-	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
-	rl := NewPinRateLimiter()
-	rl.now = func() time.Time { return now }
+// A hash written by the original hand-rolled PBKDF2 must keep verifying
+// after the switch to crypto/pbkdf2, or every stored PIN would stop working.
+func TestLegacyPINHashStillVerifies(t *testing.T) {
+	const legacy = "pinv1$30313233343536373839616263646566$192a941d12104acf3ed2287cfe88b5bb9a27cd6726b0477ca5e0be6e53c4e90b"
+	if !VerifyPIN("2468", legacy) || VerifyPIN("2469", legacy) {
+		t.Fatal("legacy pinv1 hash no longer verifies")
+	}
+}
 
-	for i := 0; i < pinMaxFailures; i++ {
-		if ok, _ := rl.Allow("100.64.0.2:12345"); !ok {
-			t.Fatalf("attempt %d should be allowed", i)
+func TestPINLimiterEscalatesAndBoundsGlobally(t *testing.T) {
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	l := newPINLimiter(func() time.Time { return now })
+
+	for i := 0; i < pinClientFailures; i++ {
+		if ok, _ := l.reserve("100.64.0.2"); !ok {
+			t.Fatalf("attempt %d refused", i)
 		}
-		rl.RecordFailure("100.64.0.2:12345")
 	}
-	if ok, retry := rl.Allow("100.64.0.2:54321"); ok || retry <= 0 {
-		t.Fatalf("expected rate limit after %d failures, got ok=%v retry=%v", pinMaxFailures, ok, retry)
+	if ok, retry := l.reserve("100.64.0.2"); ok || retry != pinBaseLockout {
+		t.Fatalf("first lockout: ok=%v retry=%v want %v", ok, retry, pinBaseLockout)
 	}
-	// Another peer is unaffected.
-	if ok, _ := rl.Allow("100.64.0.9:11111"); !ok {
-		t.Fatal("expected different peer to remain allowed")
+	if ok, _ := l.reserve("100.64.0.9"); !ok {
+		t.Fatal("another client was locked out")
 	}
-	// Reset clears lockout.
-	rl.Reset("100.64.0.2:99999")
-	if ok, _ := rl.Allow("100.64.0.2:99999"); !ok {
-		t.Fatal("expected allowed after Reset")
+
+	// The second lockout doubles.
+	now = now.Add(pinBaseLockout)
+	for i := 0; i < pinClientFailures; i++ {
+		if ok, _ := l.reserve("100.64.0.2"); !ok {
+			t.Fatalf("after first lockout, attempt %d refused", i)
+		}
+	}
+	if ok, retry := l.reserve("100.64.0.2"); ok || retry != 2*pinBaseLockout {
+		t.Fatalf("second lockout: ok=%v retry=%v want %v", ok, retry, 2*pinBaseLockout)
+	}
+
+	// A correct PIN clears the client's history.
+	l.succeeded("100.64.0.2")
+	if ok, _ := l.reserve("100.64.0.2"); !ok {
+		t.Fatal("client still locked after a correct PIN")
+	}
+
+	// Spreading guesses over many addresses hits the global budget.
+	fresh := newPINLimiter(func() time.Time { return now })
+	for i := 0; i < pinGlobalFailures; i++ {
+		if ok, _ := fresh.reserve(fmt.Sprintf("10.0.%d.%d", i/250, i%250)); !ok {
+			t.Fatalf("global attempt %d refused early", i)
+		}
+	}
+	if ok, retry := fresh.reserve("10.9.9.9"); ok || retry <= 0 || retry > pinGlobalWindow {
+		t.Fatalf("global budget: ok=%v retry=%v", ok, retry)
+	}
+}
+
+func TestNewProviderRegistry(t *testing.T) {
+	hash, err := HashPIN("4242")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		spec    ProviderSpec
+		mode    Mode
+		wantErr string
+	}{
+		"empty is none":         {spec: ProviderSpec{}, mode: ModeNone},
+		"pin hash derives pin":  {spec: ProviderSpec{PinHash: hash}, mode: ModePIN},
+		"explicit pin":          {spec: ProviderSpec{Mode: "PIN", PinHash: hash}, mode: ModePIN},
+		"pin without hash":      {spec: ProviderSpec{Mode: ModePIN}, wantErr: "needs a library PIN"},
+		"pin with garbage hash": {spec: ProviderSpec{PinHash: "plaintext-1234"}, wantErr: "unknown format"},
+		"none with a pin":       {spec: ProviderSpec{Mode: ModeNone, PinHash: hash}, wantErr: "conflicts"},
+		"oidc without config":   {spec: ProviderSpec{Mode: ModeOIDC}, wantErr: "missing"},
+		"oidc with http issuer": {spec: ProviderSpec{Mode: ModeOIDC, OIDC: &OIDCConfig{Issuer: "http://idp.example", ClientID: "c", AllowedSubjects: []string{"a"}}}, wantErr: "https"},
+		"oidc valid, not built": {spec: ProviderSpec{Mode: ModeOIDC, OIDC: &OIDCConfig{Issuer: "https://idp.example/realms/home", ClientID: "hdrtoys", AllowedSubjects: []string{"me@example.com"}}}, wantErr: "not available in this build"},
+		"unknown mode":          {spec: ProviderSpec{Mode: "saml"}, wantErr: "unknown auth provider \"saml\" (available: none, pin)"},
+	} {
+		p, err := NewProvider(tc.spec)
+		if tc.wantErr != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("%s: err=%v, want it to mention %q", name, err, tc.wantErr)
+			}
+			continue
+		}
+		if err != nil || p.Mode() != tc.mode {
+			t.Errorf("%s: got %v, %v; want mode %q", name, p, err, tc.mode)
+		}
 	}
 }

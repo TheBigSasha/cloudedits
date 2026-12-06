@@ -201,16 +201,16 @@ func TestOriginPolicy(t *testing.T) {
 		"http://localhost.evil.example":    false,
 		"http://127.0.0.1.evil.example:80": false,
 	} {
-		if got := pol.allows(remote, origin); got != want {
+		if got := pol.allows(remote, origin, true); got != want {
 			t.Errorf("remote request, origin %q: allows=%v want %v", origin, got, want)
 		}
 	}
 	for _, origin := range []string{"http://localhost:3000", "http://127.0.0.1:3000", "http://[::1]:3000", "https://app.localhost"} {
-		if !pol.allows(local, origin) {
+		if !pol.allows(local, origin, true) {
 			t.Errorf("loopback request, origin %q: want allowed", origin)
 		}
 	}
-	if pol.allows(local, "http://localhost.evil.example") || pol.allows(local, "null") {
+	if pol.allows(local, "http://localhost.evil.example", true) || pol.allows(local, "null", true) {
 		t.Errorf("loopback request must not allow look-alike or null origins")
 	}
 
@@ -220,8 +220,39 @@ func TestOriginPolicy(t *testing.T) {
 		}
 	}
 	anyPol, err := newOriginPolicy("*")
-	if err != nil || !anyPol.allows(remote, "https://evil.example") {
-		t.Fatalf("explicit * must disable enforcement: %v", err)
+	if err != nil || !anyPol.allows(remote, "https://evil.example", false) {
+		t.Fatalf("explicit * must disable enforcement for bearer-only access: %v", err)
+	}
+	if anyPol.allows(local, "https://evil.example", true) {
+		t.Fatal("explicit * must not admit foreign origins while network position alone authenticates")
+	}
+}
+
+// "*" while network position counts for anything would let any page the
+// owner visits use it, so it is refused at startup; with --require-token it
+// is allowed.
+func TestWildcardOriginNeedsBearerOnlyAccess(t *testing.T) {
+	srv, _, _ := newTestServer(t, "")
+	opts := srv.opts
+	opts.AllowedOrigins = []string{"*"}
+	if _, err := New(opts); err == nil || !strings.Contains(err.Error(), `"*"`) {
+		t.Fatalf("New accepted * with loopback identity: %v", err)
+	}
+	pin, err := auth.NewProvider(auth.ProviderSpec{PinHash: mustHashPIN(t, "4242")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts.Gate = auth.NewGate(auth.PeerIdentity{AllowLoopback: true}, nil, pin)
+	if _, err := New(opts); err == nil {
+		t.Fatal("New accepted * under the pin provider: any page could drive the PIN exchange")
+	}
+	opts.Gate = auth.NewGate(auth.PeerIdentity{StaticToken: "tok-123", RequireToken: true, AllowLoopback: true}, nil, nil)
+	open, err := New(opts)
+	if err != nil {
+		t.Fatalf("New refused * with --require-token: %v", err)
+	}
+	if rec := (probe{path: "/assets", origin: "https://anything.example", remote: "203.0.113.7:5000", headers: map[string]string{"Authorization": "Bearer tok-123"}}).do(open); rec.Code != http.StatusOK {
+		t.Fatalf("* with bearer: status %d", rec.Code)
 	}
 }
 
@@ -249,12 +280,11 @@ func TestForeignOriginRefusedForTailnetIdentity(t *testing.T) {
 	srv, _, _ := newTestServer(t, "")
 	opts := srv.opts
 	opts.PublicBaseURL = "https://library.tail1234.ts.net"
-	opts.Auth = &auth.CompositeAuthenticator{
-		Sessions: opts.Sessions,
+	opts.Gate = auth.NewGate(auth.PeerIdentity{
 		WhoIs: func(context.Context, string) (string, bool, error) {
 			return "owner@example.com", true, nil
 		},
-	}
+	}, nil, nil)
 	tn, err := New(opts)
 	if err != nil {
 		t.Fatal(err)

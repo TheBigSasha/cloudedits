@@ -21,7 +21,7 @@ func TestStaleTokenFallsBackToConnectionIdentity(t *testing.T) {
 		}
 		return "stranger@other.example", false, nil
 	}
-	afterRestart := &CompositeAuthenticator{Sessions: NewSessionManager(time.Hour), StaticToken: "secret-123", WhoIs: whoIs, AllowLoopback: true}
+	afterRestart := NewGate(PeerIdentity{StaticToken: "secret-123", WhoIs: whoIs, AllowLoopback: true}, NewSessionManager(time.Hour), nil)
 
 	req := func(remote, host, bearer string) *http.Request {
 		r := httptest.NewRequest(http.MethodGet, "http://"+host+"/assets/a1/file", nil)
@@ -57,7 +57,7 @@ func TestStaleTokenFallsBackToConnectionIdentity(t *testing.T) {
 	}
 
 	// Token mode: connection identity never applies, stale or not.
-	tokenMode := &CompositeAuthenticator{Sessions: NewSessionManager(time.Hour), StaticToken: "secret-123", RequireToken: true, WhoIs: whoIs, AllowLoopback: true}
+	tokenMode := NewGate(PeerIdentity{StaticToken: "secret-123", RequireToken: true, WhoIs: whoIs, AllowLoopback: true}, NewSessionManager(time.Hour), nil)
 	for name, r := range map[string]*http.Request{
 		"tailnet owner, stale session": req("100.64.0.9:51234", "library.example.ts.net", staleSession),
 		"local owner, wrong token":     req("127.0.0.1:5000", "127.0.0.1:8787", "secret-124"),

@@ -107,9 +107,11 @@ func newOriginPolicy(entries ...string) (*originPolicy, error) {
 
 // allows reports whether a request carrying the given Origin header may be
 // served. Requests without an Origin header (non-browser clients, same-origin
-// GETs, top-level navigations) are not subject to the policy.
-func (p *originPolicy) allows(r *http.Request, origin string) bool {
-	if origin == "" || p.any {
+// GETs, top-level navigations) are not subject to the policy. The "*" entry
+// is honoured only while ambientAuth is false: while network position counts
+// for anything, a wildcard would hand it to every page the owner visits.
+func (p *originPolicy) allows(r *http.Request, origin string, ambientAuth bool) bool {
+	if origin == "" || (p.any && !ambientAuth) {
 		return true
 	}
 	canon, ok := canonicalOrigin(origin)

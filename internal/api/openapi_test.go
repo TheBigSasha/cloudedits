@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"github.com/thebigsasha/cloudedits/internal/auth"
 )
 
 // openAPIDoc is the slice of docs/openapi.yaml these tests hold the server
@@ -143,7 +145,21 @@ func TestLiveResponsesMatchOpenAPI(t *testing.T) {
 			}
 		}
 	}
-	requireProps("GET /capabilities", do(http.MethodGet, "/capabilities").Body.Bytes(), "CapabilitiesResponse")
+	capsBody := do(http.MethodGet, "/capabilities").Body.Bytes()
+	requireProps("GET /capabilities", capsBody, "CapabilitiesResponse")
+	var capsDoc struct {
+		Auth json.RawMessage `json:"auth"`
+	}
+	_ = json.Unmarshal(capsBody, &capsDoc)
+	requireProps("GET /capabilities auth", capsDoc.Auth, "AuthDescriptor")
+	pinRec := httptest.NewRecorder()
+	pinReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8787/auth/session", strings.NewReader("{}"))
+	pinReq.RemoteAddr = "127.0.0.1:50000"
+	withProvider(t, srv, auth.ProviderSpec{PinHash: mustHashPIN(t, "4242")}).ServeHTTP(pinRec, pinReq)
+	if pinRec.Code != http.StatusUnauthorized {
+		t.Fatalf("POST /auth/session without a PIN: %d", pinRec.Code)
+	}
+	requireProps("POST /auth/session challenge", pinRec.Body.Bytes(), "AuthChallenge")
 	requireProps("GET /assets/{id}", do(http.MethodGet, "/assets/"+assetID).Body.Bytes(), "AssetSummary")
 	requireProps("GET /changes", do(http.MethodGet, "/changes").Body.Bytes(), "ChangesResponse")
 	requireProps("GET /assets/missing (error)", do(http.MethodGet, "/assets/bm9wZQ").Body.Bytes(), "ErrorResponse")

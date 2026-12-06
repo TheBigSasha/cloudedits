@@ -27,14 +27,36 @@ func requestForPattern(t *testing.T, pattern string) *http.Request {
 	return httptest.NewRequest(method, "http://library.example"+path, strings.NewReader("{}"))
 }
 
+// publicRoutes pins every route that answers without authentication. Marking
+// a new route AuthPublic fails TestEveryMuxRouteIsGovernedByRouteSpec until it
+// is added here deliberately.
+var publicRoutes = map[string]bool{
+	"GET /{$}":          true,
+	"GET /open":         true,
+	"GET /h/{id}":       true,
+	"GET /capabilities": true,
+}
+
 // TestEveryMuxRouteIsGovernedByRouteSpec enumerates the patterns actually
 // registered on the live router (not the route table the server reports) and
 // proves that each one is a declared RouteSpec whose auth policy and
-// permission are enforced in front of the handler. A handler wired straight
-// onto the mux, or a RouteSpec whose wrapper is bypassed, fails this test.
+// permission are enforced in front of the handler, under every access
+// provider. A handler wired straight onto the mux, or a RouteSpec whose
+// wrapper is bypassed, fails this test.
 func TestEveryMuxRouteIsGovernedByRouteSpec(t *testing.T) {
-	srv, _, _ := newTestServer(t, "")
+	for _, mode := range auth.AvailableModes() {
+		t.Run(string(mode), func(t *testing.T) {
+			srv, _, _ := newTestServer(t, "")
+			if mode == auth.ModePIN {
+				srv = withProvider(t, srv, auth.ProviderSpec{PinHash: mustHashPIN(t, "4242")})
+			}
+			auditRoutes(t, srv, mode)
+		})
+	}
+}
 
+func auditRoutes(t *testing.T, srv *Server, mode auth.Mode) {
+	t.Helper()
 	specs := map[string]RouteSpec{}
 	for _, spec := range srv.Routes() {
 		specs[spec.Method+" "+spec.Pattern] = spec
@@ -59,8 +81,9 @@ func TestEveryMuxRouteIsGovernedByRouteSpec(t *testing.T) {
 
 	// A valid session whose principal holds no permission at all: every
 	// Authenticated route must authenticate it and then refuse it.
-	powerless, _ := srv.sessions.Issue(&auth.Principal{Subject: "audit:powerless", Scopes: map[auth.Permission]bool{}})
+	powerless, _ := srv.gate.Sessions().Issue(&auth.Principal{Subject: "audit:powerless", Scopes: map[auth.Permission]bool{}})
 
+	exchanges := 0
 	for _, pattern := range registered {
 		if pattern == "/" {
 			continue
@@ -68,6 +91,9 @@ func TestEveryMuxRouteIsGovernedByRouteSpec(t *testing.T) {
 		spec := specs[pattern]
 		if spec.Auth == auth.AuthUnset || spec.ResourceScope < auth.ScopeNone || spec.SLOBudgetMs <= 0 {
 			t.Errorf("%s: incomplete RouteSpec %+v", pattern, spec)
+		}
+		if (spec.Auth == auth.AuthPublic) != publicRoutes[pattern] {
+			t.Errorf("%s: AuthPolicy %v disagrees with the pinned public route list", pattern, spec.Auth)
 		}
 
 		anon := requestForPattern(t, pattern)
@@ -81,6 +107,13 @@ func TestEveryMuxRouteIsGovernedByRouteSpec(t *testing.T) {
 		weakRec := httptest.NewRecorder()
 		srv.ServeHTTP(weakRec, weak)
 
+		// The local owner with no credential: ambient identity.
+		local := requestForPattern(t, pattern)
+		local.Host = "127.0.0.1:8787"
+		local.RemoteAddr = "127.0.0.1:40000"
+		localRec := httptest.NewRecorder()
+		srv.ServeHTTP(localRec, local)
+
 		switch spec.Auth {
 		case auth.AuthAuthenticated:
 			if spec.Permission == auth.PermNone {
@@ -91,6 +124,17 @@ func TestEveryMuxRouteIsGovernedByRouteSpec(t *testing.T) {
 			}
 			if weakRec.Code != http.StatusForbidden {
 				t.Errorf("%s: session lacking %q got %d, want 403", pattern, spec.Permission, weakRec.Code)
+			}
+			if mode != auth.ModeNone && localRec.Code != http.StatusUnauthorized {
+				t.Errorf("%s: %s provider let ambient loopback identity through (%d), want 401", pattern, mode, localRec.Code)
+			}
+		case auth.AuthSessionExchange:
+			exchanges++
+			if anonRec.Code != http.StatusUnauthorized || strings.Contains(anonRec.Body.String(), "ses_") {
+				t.Errorf("%s: anonymous network request got %d %.80s, want 401 without a token", pattern, anonRec.Code, anonRec.Body.String())
+			}
+			if mode != auth.ModeNone && strings.Contains(localRec.Body.String(), "ses_") {
+				t.Errorf("%s: %s provider issued a session without its challenge", pattern, mode)
 			}
 		case auth.AuthDevOnly:
 			if !HasTestRoutes() {
@@ -103,12 +147,15 @@ func TestEveryMuxRouteIsGovernedByRouteSpec(t *testing.T) {
 			if spec.Permission != auth.PermNone {
 				t.Errorf("%s: public route declares Permission %q it cannot enforce", pattern, spec.Permission)
 			}
-			if spec.Method != http.MethodGet && anonRec.Code != http.StatusUnauthorized {
-				t.Errorf("%s: public non-GET route served an anonymous network caller (%d)", pattern, anonRec.Code)
+			if spec.Method != http.MethodGet {
+				t.Errorf("%s: public routes must be GET", pattern)
 			}
 		default:
 			t.Errorf("%s: unknown AuthPolicy %v", pattern, spec.Auth)
 		}
+	}
+	if exchanges != 1 {
+		t.Errorf("live router has %d session exchange routes, want exactly 1", exchanges)
 	}
 
 	// Anything outside the table lands on the fallback and is never served.

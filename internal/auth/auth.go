@@ -3,17 +3,11 @@
 package auth
 
 import (
-	"context"
-	"crypto/rand"
-	"crypto/subtle"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"strings"
-	"sync"
-	"time"
 )
 
 // AuthPolicy declares whether a route is public, authenticated, or dev-only.
@@ -28,6 +22,10 @@ const (
 	AuthAuthenticated
 	// AuthDevOnly is strictly permitted only in //go:build dev_apis builds.
 	AuthDevOnly
+	// AuthSessionExchange marks the single session-exchange route
+	// (POST /auth/session). The route middleware runs Gate.Exchange in front
+	// of it; its handler only serializes the issued session.
+	AuthSessionExchange
 )
 
 func (p AuthPolicy) String() string {
@@ -38,6 +36,8 @@ func (p AuthPolicy) String() string {
 		return "Authenticated"
 	case AuthDevOnly:
 		return "DevOnly"
+	case AuthSessionExchange:
+		return "SessionExchange"
 	default:
 		return "Unset"
 	}
@@ -139,11 +139,6 @@ func OwnerPrincipal(subject string) *Principal {
 	}
 }
 
-// Authenticator extracts and validates a caller's Principal.
-type Authenticator interface {
-	Authenticate(r *http.Request) (*Principal, error)
-}
-
 // Authorizer enforces Permission and ResourceScope checks on a Principal.
 type Authorizer interface {
 	Authorize(p *Principal, perm Permission, scope ResourceScope, res ResourceRef) error
@@ -172,230 +167,6 @@ func (DefaultAuthorizer) Authorize(p *Principal, perm Permission, _ ResourceScop
 		}
 	}
 	return nil
-}
-
-// WhoIsFunc resolves a remote address to a verified Tailnet peer login name
-// and whether the peer belongs to the owner account.
-type WhoIsFunc func(ctx context.Context, remoteAddr string) (login string, isOwner bool, err error)
-
-// SessionManager issues short-lived tab-scoped session bearer tokens held in
-// memory only (never in URLs).
-type SessionManager struct {
-	mu       sync.RWMutex
-	sessions map[string]sessionRecord
-	ttl      time.Duration
-}
-
-type sessionRecord struct {
-	principal *Principal
-	expiresAt time.Time
-}
-
-// NewSessionManager creates a new SessionManager.
-func NewSessionManager(ttl time.Duration) *SessionManager {
-	if ttl <= 0 {
-		ttl = 30 * time.Minute
-	}
-	return &SessionManager{
-		sessions: map[string]sessionRecord{},
-		ttl:      ttl,
-	}
-}
-
-// maxSessions caps live session tokens. Expired tokens are otherwise removed
-// only when presented again, so a caller looping on POST /auth/session would
-// grow the table without bound.
-const maxSessions = 4096
-
-// Issue creates a short-lived session bearer token for p.
-func (sm *SessionManager) Issue(p *Principal) (token string, expiresAt time.Time) {
-	b := make([]byte, 24)
-	_, _ = rand.Read(b)
-	token = "ses_" + hex.EncodeToString(b)
-	now := time.Now().UTC()
-	expiresAt = now.Add(sm.ttl)
-
-	sm.mu.Lock()
-	if len(sm.sessions) >= maxSessions {
-		sm.evictLocked(now)
-	}
-	sm.sessions[token] = sessionRecord{principal: p, expiresAt: expiresAt}
-	sm.mu.Unlock()
-	return token, expiresAt
-}
-
-// evictLocked drops every expired session and, if the table is still full,
-// the session closest to expiry.
-func (sm *SessionManager) evictLocked(now time.Time) {
-	var oldest string
-	var oldestExp time.Time
-	for tok, rec := range sm.sessions {
-		if now.After(rec.expiresAt) {
-			delete(sm.sessions, tok)
-			continue
-		}
-		if oldest == "" || rec.expiresAt.Before(oldestExp) {
-			oldest, oldestExp = tok, rec.expiresAt
-		}
-	}
-	if len(sm.sessions) >= maxSessions && oldest != "" {
-		delete(sm.sessions, oldest)
-	}
-}
-
-// Validate checks a session bearer token and returns its Principal.
-func (sm *SessionManager) Validate(token string) (*Principal, bool) {
-	sm.mu.RLock()
-	rec, ok := sm.sessions[token]
-	sm.mu.RUnlock()
-	if !ok {
-		return nil, false
-	}
-	if time.Now().UTC().After(rec.expiresAt) {
-		sm.mu.Lock()
-		delete(sm.sessions, token)
-		sm.mu.Unlock()
-		return nil, false
-	}
-	return rec.principal, true
-}
-
-// RevokeAll invalidates every issued session token (e.g. when the library PIN
-// is set, changed, or cleared).
-func (sm *SessionManager) RevokeAll() {
-	if sm == nil {
-		return
-	}
-	sm.mu.Lock()
-	clear(sm.sessions)
-	sm.mu.Unlock()
-}
-
-// PinAuthenticator is an optional interface implemented by authenticators that
-// support an interactive PIN gate for POST /auth/session.
-type PinAuthenticator interface {
-	HasPIN() bool
-	PinHashValue() string
-	AuthenticateBase(r *http.Request) (*Principal, error)
-}
-
-// CompositeAuthenticator combines session tokens, static bearer tokens,
-// optional library PIN gating, Tailnet WhoIs identity, and optional loopback access.
-type CompositeAuthenticator struct {
-	Sessions      *SessionManager
-	StaticToken   string
-	RequireToken  bool
-	AllowLoopback bool
-	WhoIs         WhoIsFunc
-
-	pinMu   sync.RWMutex
-	PinHash string
-}
-
-// HasPIN reports whether a library PIN is currently configured.
-func (a *CompositeAuthenticator) HasPIN() bool {
-	return a.PinHashValue() != ""
-}
-
-// PinHashValue returns the active salted PIN hash (or empty if disabled).
-func (a *CompositeAuthenticator) PinHashValue() string {
-	if a == nil {
-		return ""
-	}
-	a.pinMu.RLock()
-	h := strings.TrimSpace(a.PinHash)
-	a.pinMu.RUnlock()
-	return h
-}
-
-// SetPinHash updates the active PIN hash and revokes existing session tokens.
-func (a *CompositeAuthenticator) SetPinHash(hash string) {
-	if a == nil {
-		return
-	}
-	a.pinMu.Lock()
-	a.PinHash = strings.TrimSpace(hash)
-	a.pinMu.Unlock()
-	a.Sessions.RevokeAll()
-}
-
-// AuthenticateBase resolves the caller's underlying identity (Bearer token,
-// Tailnet WhoIs, or trusted loopback) without enforcing the PIN gate. It is
-// used by POST /auth/session to verify network/peer authority before checking
-// the library PIN.
-func (a *CompositeAuthenticator) AuthenticateBase(r *http.Request) (*Principal, error) {
-	// 1. Bearer header: check issued session tokens, then static token.
-	if tok := ExtractBearer(r); tok != "" {
-		if a.Sessions != nil {
-			if p, ok := a.Sessions.Validate(tok); ok {
-				return p, nil
-			}
-		}
-		if a.StaticToken != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(a.StaticToken)) == 1 {
-			return OwnerPrincipal("token:default"), nil
-		}
-	}
-
-	if a.RequireToken {
-		return nil, ErrUnauthorized
-	}
-
-	// 2. Verified Tailscale WhoIs identity.
-	if a.WhoIs != nil {
-		login, isOwner, err := a.WhoIs(r.Context(), r.RemoteAddr)
-		if err == nil && login != "" && isOwner {
-			return OwnerPrincipal("tailnet:" + login), nil
-		}
-	}
-
-	// 3. Explicit loopback mode (local dev / CLI / single-host setup). Ambient
-	// trust is granted only to direct loopback connections addressed to a
-	// loopback Host, never to DNS-rebound or reverse-proxied requests.
-	if a.AllowLoopback && IsTrustedLoopbackRequest(r) {
-		return OwnerPrincipal("loopback:local"), nil
-	}
-
-	return nil, ErrUnauthorized
-}
-
-// Authenticate resolves the caller Principal or returns ErrUnauthorized.
-func (a *CompositeAuthenticator) Authenticate(r *http.Request) (*Principal, error) {
-	// 1. Bearer header: check issued session tokens, then static token.
-	if tok := ExtractBearer(r); tok != "" {
-		if a.Sessions != nil {
-			if p, ok := a.Sessions.Validate(tok); ok {
-				return p, nil
-			}
-		}
-		if a.StaticToken != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(a.StaticToken)) == 1 {
-			return OwnerPrincipal("token:default"), nil
-		}
-	}
-
-	// When token mode or a library PIN is enabled, ambient network trust
-	// (Tailnet WhoIs / loopback) is not sufficient on its own: callers must
-	// first unlock via POST /auth/session (providing the PIN) to obtain a
-	// short-lived session bearer token.
-	if a.RequireToken || a.HasPIN() {
-		return nil, ErrUnauthorized
-	}
-
-	// 3. Verified Tailscale WhoIs identity.
-	if a.WhoIs != nil {
-		login, isOwner, err := a.WhoIs(r.Context(), r.RemoteAddr)
-		if err == nil && login != "" && isOwner {
-			return OwnerPrincipal("tailnet:" + login), nil
-		}
-	}
-
-	// 4. Explicit loopback mode (local dev / CLI / single-host setup). Ambient
-	// trust is granted only to direct loopback connections addressed to a
-	// loopback Host, never to DNS-rebound or reverse-proxied requests.
-	if a.AllowLoopback && IsTrustedLoopbackRequest(r) {
-		return OwnerPrincipal("loopback:local"), nil
-	}
-
-	return nil, ErrUnauthorized
 }
 
 // ExtractBearer extracts the token from an Authorization: Bearer <tok> header.

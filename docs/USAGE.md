@@ -49,6 +49,12 @@ cloudedits serve --tsnet --owner-user-id 1234567890
 # Run foreground server on local HTTP (loopback/LAN)
 cloudedits serve --listen 127.0.0.1:8787 --folder ~/Pictures
 
+# Require a 4-6 digit library PIN on every device that opens the library
+# (read from stdin, never from the command line; a running server applies it within seconds)
+cloudedits pin set
+cloudedits pin status
+cloudedits pin clear
+
 # Require explicit bearer token (read from the environment; flags are visible in the process list)
 CLOUDEDITS_TOKEN="$TOKEN" cloudedits serve --listen 127.0.0.1:8787 --folder ~/Pictures --require-token
 

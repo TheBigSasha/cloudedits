@@ -22,17 +22,16 @@ func TestSessionTokensAndQueryParamRejected(t *testing.T) {
 	}
 
 	// Query-string credentials (?bt=) are never accepted.
-	a := &CompositeAuthenticator{Sessions: sm, RequireToken: true}
+	a := NewGate(PeerIdentity{RequireToken: true}, sm, nil)
 	r := httptest.NewRequest(http.MethodGet, "/assets/asset-123/blob?bt="+tok, nil)
 	if _, err := a.Authenticate(r); err == nil {
 		t.Fatal("expected ?bt= query parameter to be rejected")
 	}
 }
 
-func TestCompositeAuthenticatorModes(t *testing.T) {
+func TestGatePeerIdentity(t *testing.T) {
 	sm := NewSessionManager(5 * time.Minute)
-	a := &CompositeAuthenticator{
-		Sessions:      sm,
+	id := PeerIdentity{
 		StaticToken:   "secret-123",
 		RequireToken:  false,
 		AllowLoopback: true,
@@ -43,6 +42,7 @@ func TestCompositeAuthenticatorModes(t *testing.T) {
 			return "stranger@other.com", false, nil
 		},
 	}
+	a := NewGate(id, sm, nil)
 
 	// 1. Tailnet owner succeeds.
 	r := httptest.NewRequest(http.MethodGet, "/assets", nil)
@@ -60,7 +60,8 @@ func TestCompositeAuthenticatorModes(t *testing.T) {
 	}
 
 	// 3. Static bearer token succeeds even when RequireToken=true.
-	a.RequireToken = true
+	id.RequireToken = true
+	a = NewGate(id, sm, nil)
 	r3 := httptest.NewRequest(http.MethodGet, "/assets", nil)
 	r3.RemoteAddr = "127.0.0.1:4444"
 	if _, err := a.Authenticate(r3); err == nil {
