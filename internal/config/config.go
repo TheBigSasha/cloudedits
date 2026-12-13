@@ -60,6 +60,107 @@ type Config struct {
 	Folders     []FolderConfig `json:"folders"`
 	// AllowedOrigins lists extra browser origins allowed to call the API.
 	AllowedOrigins []string `json:"allowedOrigins,omitempty"`
+	// ImportDir is the optional destination for tethered and remote uploads
+	// (POST /imports). It is the only place the server creates media files;
+	// it never overwrites, renames, or removes existing ones. Empty disables
+	// uploads with an actionable error. SetImportDir also shares it as a
+	// library folder so imported photos are indexed.
+	ImportDir string `json:"importDir,omitempty"`
+	// ExportDir is the optional destination for server-side batch exports.
+	// Empty means <sidecar root of the first folder>/exports, i.e.
+	// <folder>/.hdrtoys/exports by default.
+	ExportDir string `json:"exportDir,omitempty"`
+	// ExportCommand is the external renderer argv for server-side batch
+	// export (see docs/EXPORT_RUNNER.md). Empty disables server export.
+	ExportCommand []string `json:"exportCommand,omitempty"`
+}
+
+// SetImportDir validates dir, records it as the import destination, and adds
+// it as a library folder unless an existing folder already contains it. An
+// empty dir clears the setting.
+func (c *Config) SetImportDir(dir string) error {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		c.ImportDir = ""
+		return nil
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("%s is not a directory", abs)
+	}
+	if _, _, ok := c.FolderContaining(abs); !ok {
+		if _, err := c.AddFolder(abs, ""); err != nil {
+			return err
+		}
+	}
+	c.ImportDir = abs
+	return nil
+}
+
+// SetExportDir validates and records the batch export destination. An empty
+// dir restores the default (<folder>/.hdrtoys/exports).
+func (c *Config) SetExportDir(dir string) error {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		c.ExportDir = ""
+		return nil
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
+	if info, err := os.Stat(abs); err == nil && !info.IsDir() {
+		return fmt.Errorf("%s is not a directory", abs)
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	c.ExportDir = abs
+	return nil
+}
+
+// FolderContaining returns the configured folder that holds path (the
+// deepest one when folders nest) and path relative to it in POSIX form.
+func (c *Config) FolderContaining(path string) (FolderConfig, string, bool) {
+	return FolderContaining(c.Folders, path)
+}
+
+// FolderContaining returns the folder of folders that holds path (the deepest
+// one when folders nest) and path relative to it in POSIX form ("" when path
+// is the folder itself).
+func FolderContaining(folders []FolderConfig, path string) (FolderConfig, string, bool) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return FolderConfig{}, "", false
+	}
+	var (
+		best    FolderConfig
+		bestRel string
+		found   bool
+	)
+	for _, f := range folders {
+		fp := filepath.Clean(f.Path)
+		var rel string
+		if SameFolderPath(fp, abs) {
+			rel = ""
+		} else {
+			r, err := filepath.Rel(fp, abs)
+			if err != nil || r == ".." || strings.HasPrefix(r, ".."+string(filepath.Separator)) || filepath.IsAbs(r) {
+				continue
+			}
+			rel = filepath.ToSlash(r)
+		}
+		if !found || len(fp) > len(filepath.Clean(best.Path)) {
+			best, bestRel, found = f, rel, true
+		}
+	}
+	return best, bestRel, found
 }
 
 // DefaultDataDir returns the OS-standard directory outside photo folders where

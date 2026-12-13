@@ -390,6 +390,237 @@ components:
           type: string
         deleted:
           type: boolean
+    ImportItemRequest:
+      type: object
+      required: [clientId, name, size, sha256]
+      properties:
+        clientId:
+          type: string
+          pattern: "^[A-Za-z0-9_-]{1,64}$"
+        name:
+          type: string
+        size:
+          type: integer
+          minimum: 1
+        sha256:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+        captureTime:
+          type: string
+          format: date-time
+        pairKey:
+          type: string
+    CreateImportRequest:
+      type: object
+      required: [source, items]
+      properties:
+        source:
+          type: string
+          enum: [tether, remote]
+        items:
+          type: array
+          minItems: 1
+          maxItems: 500
+          items:
+            $ref: "#/components/schemas/ImportItemRequest"
+    ImportItemState:
+      type: object
+      required: [clientId, status, assetId, relPath]
+      properties:
+        clientId:
+          type: string
+        status:
+          type: string
+          enum: [pending, committed, duplicate]
+        assetId:
+          type: string
+        relPath:
+          type: string
+        duplicateOf:
+          type: string
+        variantId:
+          type: string
+        pairId:
+          type: string
+        ack:
+          type: object
+          properties:
+            sha256:
+              type: string
+            bytes:
+              type: integer
+            durable:
+              type: boolean
+    ImportSessionResponse:
+      type: object
+      required: [importId, items]
+      properties:
+        importId:
+          type: string
+        source:
+          type: string
+          enum: [tether, remote]
+        createdAt:
+          type: string
+          format: date-time
+        total:
+          type: integer
+        committed:
+          type: integer
+        duplicates:
+          type: integer
+        pending:
+          type: integer
+        bytesReceived:
+          type: integer
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ImportItemState"
+    ProvisionalRecipeRequest:
+      type: object
+      required: [recipe]
+      properties:
+        recipe: {}
+        hlc:
+          type: string
+        device:
+          type: string
+    ProvisionalRecipeResponse:
+      type: object
+      required: [state, assetId, clientId]
+      properties:
+        state:
+          type: string
+          enum: [provisional, durable]
+        assetId:
+          type: string
+        clientId:
+          type: string
+        variantId:
+          type: string
+    ExportBatchRequest:
+      type: object
+      required: [assets]
+      properties:
+        assets:
+          type: array
+          minItems: 1
+          maxItems: 1000
+          items:
+            type: object
+            required: [id]
+            properties:
+              id:
+                type: string
+              variantId:
+                type: string
+        options:
+          type: object
+          properties:
+            format:
+              type: string
+            quality:
+              type: integer
+              minimum: 1
+              maximum: 100
+            maxEdge:
+              type: integer
+              minimum: 1
+            hdr:
+              type: string
+              enum: [gainmap, sdr]
+            filenameTemplate:
+              type: string
+    ExportItemStatus:
+      type: object
+      required: [index, id, status]
+      properties:
+        index:
+          type: integer
+        id:
+          type: string
+        variantId:
+          type: string
+        status:
+          type: string
+          enum: [queued, running, done, failed]
+        outputName:
+          type: string
+        bytes:
+          type: integer
+        error:
+          type: string
+    ExportJobStatus:
+      type: object
+      required: [jobId, status, total, completed, failed, bytesWritten, throughput, createdAt, exportDir]
+      properties:
+        jobId:
+          type: string
+        status:
+          type: string
+          enum: [queued, running, completed, failed, cancelled]
+        total:
+          type: integer
+        completed:
+          type: integer
+        failed:
+          type: integer
+        bytesWritten:
+          type: integer
+        throughput:
+          type: object
+          required: [bytesPerSec, itemsPerSec]
+          properties:
+            bytesPerSec:
+              type: number
+            itemsPerSec:
+              type: number
+        createdAt:
+          type: string
+          format: date-time
+        startedAt:
+          type: string
+          format: date-time
+        finishedAt:
+          type: string
+          format: date-time
+        exportDir:
+          type: string
+        error:
+          type: string
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ExportItemStatus"
+    PresetRequest:
+      type: object
+      required: [name, recipe]
+      properties:
+        name:
+          type: string
+        group:
+          type: string
+        recipe: {}
+    Preset:
+      type: object
+      required: [id, name, recipe, createdAt, updatedAt, etag]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        group:
+          type: string
+        recipe: {}
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        etag:
+          type: string
 paths:
   /:
     get:
@@ -982,3 +1213,334 @@ paths:
           description: Stored handoff state
         "404":
           description: Handoff expired or missing
+  /imports:
+    post:
+      summary: Start a tethered or remote import session and reserve asset IDs
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateImportRequest"
+      responses:
+        "201":
+          description: Import session created with reserved asset IDs or deduplicated virtual copies
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ImportSessionResponse"
+        "409":
+          description: Import destination folder is not configured on the server
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /imports/{importId}:
+    get:
+      summary: Read import session status and item states
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: importId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Current import session status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ImportSessionResponse"
+        "404":
+          description: Import session not found or expired
+        "409":
+          description: Import destination folder is not configured
+  /imports/{importId}/items/{clientId}:
+    put:
+      summary: Upload item bytes with SHA-256 checksum verification and durable ack
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: importId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: clientId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: X-Content-SHA256
+          in: header
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        "200":
+          description: Item committed durably or deduplicated as virtual copy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ImportItemState"
+        "409":
+          description: Import destination folder is not configured
+        "422":
+          description: Checksum or size mismatch; no bytes were kept
+  /imports/{importId}/items/{clientId}/recipe:
+    put:
+      summary: Persist an edit recipe for an import item before or after upload completes
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: importId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: clientId
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProvisionalRecipeRequest"
+      responses:
+        "200":
+          description: Recipe written durably to the committed asset or virtual copy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProvisionalRecipeResponse"
+        "202":
+          description: Provisional recipe staged until item bytes commit
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProvisionalRecipeResponse"
+        "409":
+          description: Import destination folder is not configured
+  /exports/batch:
+    post:
+      summary: Enqueue a server-side batch export job
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ExportBatchRequest"
+      responses:
+        "202":
+          description: Export job queued
+        "409":
+          description: Server-side export runner is unconfigured or probe failed
+  /exports:
+    get:
+      summary: List server-side batch export jobs
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Known export jobs, newest first
+  /exports/{jobId}:
+    get:
+      summary: Get server-side batch export job status, throughput, and per-item results
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: jobId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Export job status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ExportJobStatus"
+        "404":
+          description: Export job not found
+    delete:
+      summary: Cancel a queued or running batch export job
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: jobId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Cancelled export job status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ExportJobStatus"
+        "404":
+          description: Export job not found
+  /exports/{jobId}/events:
+    get:
+      summary: Subscribe to Server-Sent Events (progress and done) for a batch export job
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: jobId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: SSE event stream (`progress`, `done`)
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        "404":
+          description: Export job not found
+  /exports/{jobId}/items/{index}/file:
+    get:
+      summary: Download a single exported output file
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: jobId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: index
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Exported file bytes
+        "400":
+          description: Invalid item index
+        "404":
+          description: Export job or item output not found
+  /exports/{jobId}/archive:
+    get:
+      summary: Download a ZIP archive of all completed outputs in a batch export job
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: jobId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ZIP archive of exported outputs
+          content:
+            application/zip:
+              schema:
+                type: string
+                format: binary
+        "404":
+          description: Export job or outputs not found
+  /presets:
+    get:
+      summary: List user presets stored in library metadata
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: User presets list
+  /presets/{presetId}:
+    get:
+      summary: Read one user preset
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: presetId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: User preset
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Preset"
+        "400":
+          description: Invalid preset identifier
+        "404":
+          description: Preset not found
+    put:
+      summary: Create or update a user preset (supports conditional If-Match ETag)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: presetId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: If-Match
+          in: header
+          required: false
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PresetRequest"
+      responses:
+        "200":
+          description: Saved preset with updated ETag
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Preset"
+        "412":
+          description: Precondition failed (If-Match ETag mismatch)
+    delete:
+      summary: Delete a user preset
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: presetId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: If-Match
+          in: header
+          required: false
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Preset deleted
+        "404":
+          description: Preset not found
+        "412":
+          description: Precondition failed (If-Match ETag mismatch)

@@ -176,7 +176,12 @@ func (idx *Index) observedHLC(latest string) string {
 
 // journalObservedTx appends an observed entry for assetID and returns its seq.
 func journalObservedTx(ctx context.Context, tx *sql.Tx, assetID, field, hlcStr string) (int64, error) {
-	raw, err := json.Marshal(sidecar.TruthOp{HLC: hlcStr, Device: observedDevice, AssetKey: assetID, Field: field})
+	return journalObservedValueTx(ctx, tx, assetID, field, hlcStr, nil)
+}
+
+// journalObservedValueTx is journalObservedTx with an op value.
+func journalObservedValueTx(ctx context.Context, tx *sql.Tx, assetID, field, hlcStr string, value any) (int64, error) {
+	raw, err := json.Marshal(sidecar.TruthOp{HLC: hlcStr, Device: observedDevice, AssetKey: assetID, Field: field, Value: value})
 	if err != nil {
 		return 0, err
 	}

@@ -26,12 +26,20 @@ Every CLI subcommand supports `--json` and deterministic exit codes:
 ### Commands
 
 ```bash
-# Configure folders, enrol on Tailscale (reads auth key from stdin), and install the login service
+# Configure folders (with optional capture/import and export destinations), enrol on Tailscale, and install the login service
 echo "$TS_AUTHKEY" | cloudedits setup \
   --folder ~/Pictures \
+  --import-dir ~/Pictures/Captures \
+  --export-dir ~/Pictures/Exports \
   --hostname library \
   --tailscale-auth-key-stdin \
   --install-service \
+  --json
+
+# Optional: configure an external batch export runner CLI (repeatable flag, or JSON string array)
+cloudedits setup \
+  --export-command node \
+  --export-command /path/to/export-runner.mjs \
   --json
 
 # Manage the per-user background service (launchd / systemd --user / Task Scheduler)
