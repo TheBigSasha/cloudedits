@@ -169,6 +169,7 @@ func TestLiveResponsesMatchOpenAPI(t *testing.T) {
 	}
 	requireProps("POST /auth/session challenge", pinRec.Body.Bytes(), "AuthChallenge")
 	requireProps("GET /assets/{id}", do(http.MethodGet, "/assets/"+assetID).Body.Bytes(), "AssetSummary")
+	requireProps("GET /assets/facets", do(http.MethodGet, "/assets/facets").Body.Bytes(), "EXIFFacetsResponse")
 	requireProps("GET /changes", do(http.MethodGet, "/changes").Body.Bytes(), "ChangesResponse")
 	requireProps("GET /assets/missing (error)", do(http.MethodGet, "/assets/bm9wZQ").Body.Bytes(), "ErrorResponse")
 

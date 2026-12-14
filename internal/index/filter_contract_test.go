@@ -113,7 +113,11 @@ func queryPlan(t *testing.T, idx *Index, f Filter) string {
 // range-query latency budget well before 100,000 assets.
 func TestEverySortOrderIsIndexBacked(t *testing.T) {
 	idx, _ := openScanned(t, 3)
-	for _, sort := range []string{"captured", "imported", "edited", "name", "rating"} {
+	sorts := []string{
+		"captured", "imported", "edited", "name", "rating",
+		"camera", "lens", "focalLength", "aperture", "iso", "shutterSpeed",
+	}
+	for _, sort := range sorts {
 		for _, dir := range []string{"asc", "desc"} {
 			plan := queryPlan(t, idx, Filter{Sort: sort, Dir: dir})
 			if !strings.Contains(plan, "USING INDEX") && !strings.Contains(plan, "USING COVERING INDEX") {

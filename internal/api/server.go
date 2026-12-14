@@ -229,53 +229,54 @@ func (s *Server) getUpdateStatus() map[string]any {
 
 func (s *Server) coreRoutes() []RouteSpec {
 	return []RouteSpec{
-		{Method: http.MethodGet, Pattern: "/{$}", Auth: auth.AuthPublic, ResourceScope: auth.ScopeNone, SLOBudgetMs: 15, Handler: s.handleRoot},
-		{Method: http.MethodGet, Pattern: "/open", Auth: auth.AuthPublic, ResourceScope: auth.ScopeNone, SLOBudgetMs: 15, Handler: s.handleOpenRedirect},
-		{Method: http.MethodGet, Pattern: "/h/{id}", Auth: auth.AuthPublic, ResourceScope: auth.ScopeNone, SLOBudgetMs: 15, Handler: s.handleHandoffRedirect},
-		{Method: http.MethodGet, Pattern: "/capabilities", Auth: auth.AuthPublic, ResourceScope: auth.ScopeNone, SLOBudgetMs: 15, Handler: s.handleCapabilities},
-		{Method: http.MethodPost, Pattern: auth.SessionExchangePath, Auth: auth.AuthSessionExchange, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 250, Handler: s.handleAuthSession},
+		{Method: http.MethodGet, Pattern: "/{$}", Auth: auth.AuthPublic, ResourceScope: auth.ScopeNone, SLOBudgetMs: 2, Handler: s.handleRoot},
+		{Method: http.MethodGet, Pattern: "/open", Auth: auth.AuthPublic, ResourceScope: auth.ScopeNone, SLOBudgetMs: 2, Handler: s.handleOpenRedirect},
+		{Method: http.MethodGet, Pattern: "/h/{id}", Auth: auth.AuthPublic, ResourceScope: auth.ScopeNone, SLOBudgetMs: 2, Handler: s.handleHandoffRedirect},
+		{Method: http.MethodGet, Pattern: "/capabilities", Auth: auth.AuthPublic, ResourceScope: auth.ScopeNone, SLOBudgetMs: 2, Handler: s.handleCapabilities},
+		{Method: http.MethodPost, Pattern: auth.SessionExchangePath, Auth: auth.AuthSessionExchange, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 30, Handler: s.handleAuthSession},
 
-		{Method: http.MethodGet, Pattern: "/assets/count", Auth: auth.AuthAuthenticated, Permission: auth.PermLibraryRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 30, Handler: s.handleAssetsCount},
-		{Method: http.MethodGet, Pattern: "/assets/range", Auth: auth.AuthAuthenticated, Permission: auth.PermLibraryRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 60, Handler: s.handleAssetsRange},
-		{Method: http.MethodGet, Pattern: "/assets", Auth: auth.AuthAuthenticated, Permission: auth.PermLibraryRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 60, Handler: s.handleAssetsList},
-		{Method: http.MethodGet, Pattern: "/assets/{id}", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 30, Handler: s.handleAssetGet},
-		{Method: http.MethodGet, Pattern: "/assets/{id}/blob", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 40, Handler: s.handleAssetBlob},
-		{Method: http.MethodGet, Pattern: "/assets/{id}/file", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 40, Handler: s.handleAssetBlob},
-		{Method: http.MethodGet, Pattern: "/assets/{id}/recipe", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 30, Handler: s.handleAssetRecipe},
-		{Method: http.MethodPost, Pattern: "/assets/{id}/rating", Auth: auth.AuthAuthenticated, Permission: auth.PermEditsWrite, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 50, Handler: s.handlePostRating},
-		{Method: http.MethodGet, Pattern: "/assets/{id}/variants", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 30, Handler: s.handleAssetVariants},
-		{Method: http.MethodGet, Pattern: "/assets/{id}/variants/{variantId}/recipe", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 30, Handler: s.handleVariantRecipe},
-		{Method: http.MethodDelete, Pattern: "/assets/{id}/variants/{variantId}", Auth: auth.AuthAuthenticated, Permission: auth.PermVariantsWrite, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 50, Handler: s.handleDeleteVariant},
-		{Method: http.MethodPut, Pattern: "/assets/{id}/edit-thumbnail", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 80, Handler: s.handlePutEditThumbnail},
-		{Method: http.MethodGet, Pattern: "/assets/{id}/aux/{channel}", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 60, Handler: s.handleGetAuxChannel},
-		{Method: http.MethodPut, Pattern: "/assets/{id}/aux/{channel}", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 120, Handler: s.handlePutAuxChannel},
-		{Method: http.MethodDelete, Pattern: "/assets/{id}/aux/{channel}", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 60, Handler: s.handleDeleteAuxChannel},
-		{Method: http.MethodPost, Pattern: "/assets/{id}/renders", Auth: auth.AuthAuthenticated, Permission: auth.PermVariantsWrite, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 150, Handler: s.handlePostRender},
-		{Method: http.MethodGet, Pattern: "/assets/{id}/renders", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 40, Handler: s.handleListRenders},
+		{Method: http.MethodGet, Pattern: "/assets/count", Auth: auth.AuthAuthenticated, Permission: auth.PermLibraryRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 3, Handler: s.handleAssetsCount},
+		{Method: http.MethodGet, Pattern: "/assets/facets", Auth: auth.AuthAuthenticated, Permission: auth.PermLibraryRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 4, Handler: s.handleAssetsFacets},
+		{Method: http.MethodGet, Pattern: "/assets/range", Auth: auth.AuthAuthenticated, Permission: auth.PermLibraryRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 12, Handler: s.handleAssetsRange},
+		{Method: http.MethodGet, Pattern: "/assets", Auth: auth.AuthAuthenticated, Permission: auth.PermLibraryRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 8, Handler: s.handleAssetsList},
+		{Method: http.MethodGet, Pattern: "/assets/{id}", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 3, Handler: s.handleAssetGet},
+		{Method: http.MethodGet, Pattern: "/assets/{id}/blob", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 4, Handler: s.handleAssetBlob},
+		{Method: http.MethodGet, Pattern: "/assets/{id}/file", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 4, Handler: s.handleAssetBlob},
+		{Method: http.MethodGet, Pattern: "/assets/{id}/recipe", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 4, Handler: s.handleAssetRecipe},
+		{Method: http.MethodPost, Pattern: "/assets/{id}/rating", Auth: auth.AuthAuthenticated, Permission: auth.PermEditsWrite, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 30, Handler: s.handlePostRating},
+		{Method: http.MethodGet, Pattern: "/assets/{id}/variants", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 4, Handler: s.handleAssetVariants},
+		{Method: http.MethodGet, Pattern: "/assets/{id}/variants/{variantId}/recipe", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 4, Handler: s.handleVariantRecipe},
+		{Method: http.MethodDelete, Pattern: "/assets/{id}/variants/{variantId}", Auth: auth.AuthAuthenticated, Permission: auth.PermVariantsWrite, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 30, Handler: s.handleDeleteVariant},
+		{Method: http.MethodPut, Pattern: "/assets/{id}/edit-thumbnail", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 10, Handler: s.handlePutEditThumbnail},
+		{Method: http.MethodGet, Pattern: "/assets/{id}/aux/{channel}", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 4, Handler: s.handleGetAuxChannel},
+		{Method: http.MethodPut, Pattern: "/assets/{id}/aux/{channel}", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 30, Handler: s.handlePutAuxChannel},
+		{Method: http.MethodDelete, Pattern: "/assets/{id}/aux/{channel}", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 20, Handler: s.handleDeleteAuxChannel},
+		{Method: http.MethodPost, Pattern: "/assets/{id}/renders", Auth: auth.AuthAuthenticated, Permission: auth.PermVariantsWrite, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 35, Handler: s.handlePostRender},
+		{Method: http.MethodGet, Pattern: "/assets/{id}/renders", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 5, Handler: s.handleListRenders},
 
-		{Method: http.MethodPost, Pattern: "/ops", Auth: auth.AuthAuthenticated, Permission: auth.PermEditsWrite, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 50, Handler: s.handlePostOps},
-		{Method: http.MethodGet, Pattern: "/changes", Auth: auth.AuthAuthenticated, Permission: auth.PermLibraryRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 50, Handler: s.handleChanges},
+		{Method: http.MethodPost, Pattern: "/ops", Auth: auth.AuthAuthenticated, Permission: auth.PermEditsWrite, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 35, Handler: s.handlePostOps},
+		{Method: http.MethodGet, Pattern: "/changes", Auth: auth.AuthAuthenticated, Permission: auth.PermLibraryRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 8, Handler: s.handleChanges},
 
-		{Method: http.MethodPost, Pattern: "/handoff", Auth: auth.AuthAuthenticated, Permission: auth.PermHandoffCreate, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 25, Handler: s.handleCreateHandoff},
-		{Method: http.MethodGet, Pattern: "/handoff/{id}", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 25, Handler: s.handleGetHandoff},
+		{Method: http.MethodPost, Pattern: "/handoff", Auth: auth.AuthAuthenticated, Permission: auth.PermHandoffCreate, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 2, Handler: s.handleCreateHandoff},
+		{Method: http.MethodGet, Pattern: "/handoff/{id}", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 2, Handler: s.handleGetHandoff},
 
-		{Method: http.MethodPost, Pattern: "/imports", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 80, Handler: s.handleCreateImport},
-		{Method: http.MethodGet, Pattern: "/imports/{importId}", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 30, Handler: s.handleGetImport},
-		{Method: http.MethodPut, Pattern: "/imports/{importId}/items/{clientId}", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 500, Handler: s.handlePutImportItem},
-		{Method: http.MethodPut, Pattern: "/imports/{importId}/items/{clientId}/recipe", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 50, Handler: s.handlePutImportRecipe},
+		{Method: http.MethodPost, Pattern: "/imports", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 4, Handler: s.handleCreateImport},
+		{Method: http.MethodGet, Pattern: "/imports/{importId}", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 2, Handler: s.handleGetImport},
+		{Method: http.MethodPut, Pattern: "/imports/{importId}/items/{clientId}", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 45, Handler: s.handlePutImportItem},
+		{Method: http.MethodPut, Pattern: "/imports/{importId}/items/{clientId}/recipe", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 4, Handler: s.handlePutImportRecipe},
 
-		{Method: http.MethodPost, Pattern: "/exports/batch", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 120, Handler: s.handleCreateExportBatch},
-		{Method: http.MethodGet, Pattern: "/exports", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 30, Handler: s.handleListExports},
-		{Method: http.MethodGet, Pattern: "/exports/{jobId}", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 30, Handler: s.handleGetExport},
-		{Method: http.MethodDelete, Pattern: "/exports/{jobId}", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 50, Handler: s.handleDeleteExport},
-		{Method: http.MethodGet, Pattern: "/exports/{jobId}/events", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 50, Handler: s.handleExportEvents},
-		{Method: http.MethodGet, Pattern: "/exports/{jobId}/items/{index}/file", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 80, Handler: s.handleGetExportItemFile},
-		{Method: http.MethodGet, Pattern: "/exports/{jobId}/archive", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 250, Handler: s.handleGetExportArchive},
+		{Method: http.MethodPost, Pattern: "/exports/batch", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 10, Handler: s.handleCreateExportBatch},
+		{Method: http.MethodGet, Pattern: "/exports", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 2, Handler: s.handleListExports},
+		{Method: http.MethodGet, Pattern: "/exports/{jobId}", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 2, Handler: s.handleGetExport},
+		{Method: http.MethodDelete, Pattern: "/exports/{jobId}", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 3, Handler: s.handleDeleteExport},
+		{Method: http.MethodGet, Pattern: "/exports/{jobId}/events", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 3, Handler: s.handleExportEvents},
+		{Method: http.MethodGet, Pattern: "/exports/{jobId}/items/{index}/file", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 4, Handler: s.handleGetExportItemFile},
+		{Method: http.MethodGet, Pattern: "/exports/{jobId}/archive", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 8, Handler: s.handleGetExportArchive},
 
-		{Method: http.MethodGet, Pattern: "/presets", Auth: auth.AuthAuthenticated, Permission: auth.PermLibraryRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 40, Handler: s.handleListPresets},
-		{Method: http.MethodGet, Pattern: "/presets/{presetId}", Auth: auth.AuthAuthenticated, Permission: auth.PermLibraryRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 30, Handler: s.handleGetPreset},
-		{Method: http.MethodPut, Pattern: "/presets/{presetId}", Auth: auth.AuthAuthenticated, Permission: auth.PermEditsWrite, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 50, Handler: s.handlePutPreset},
-		{Method: http.MethodDelete, Pattern: "/presets/{presetId}", Auth: auth.AuthAuthenticated, Permission: auth.PermEditsWrite, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 50, Handler: s.handleDeletePreset},
+		{Method: http.MethodGet, Pattern: "/presets", Auth: auth.AuthAuthenticated, Permission: auth.PermLibraryRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 4, Handler: s.handleListPresets},
+		{Method: http.MethodGet, Pattern: "/presets/{presetId}", Auth: auth.AuthAuthenticated, Permission: auth.PermLibraryRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 3, Handler: s.handleGetPreset},
+		{Method: http.MethodPut, Pattern: "/presets/{presetId}", Auth: auth.AuthAuthenticated, Permission: auth.PermEditsWrite, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 30, Handler: s.handlePutPreset},
+		{Method: http.MethodDelete, Pattern: "/presets/{presetId}", Auth: auth.AuthAuthenticated, Permission: auth.PermEditsWrite, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 20, Handler: s.handleDeletePreset},
 	}
 }
 
@@ -551,7 +552,10 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 		"ingest":            s.ingestCaps(),
 		"serverExport":      s.serverExportCaps(),
 		"blobs":             []string{"t0", "t1", "t2", "original"},
-		"search":            []string{"q", "rating", "flag", "label", "keyword", "kind", "folder"},
+		"facets":            true,
+		"exifIndex":         true,
+		"sorts":             []string{"captured", "imported", "edited", "name", "rating", "camera", "lens", "focalLength", "aperture", "iso", "shutterSpeed"},
+		"search":            []string{"q", "rating", "flag", "label", "keyword", "kind", "folder", "camera", "lens", "focalLength", "focalMin", "focalMax", "fNumber", "aperture", "apertureMin", "apertureMax", "iso", "isoMin", "isoMax", "shutterSpeed", "shutterMin", "shutterMax", "capturedAfter", "capturedBefore"},
 	}
 	if up := s.getUpdateStatus(); up != nil {
 		caps["autoUpdate"] = up
@@ -620,17 +624,75 @@ func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, body)
 }
 
+func firstQueryValue(q url.Values, keys ...string) string {
+	for _, k := range keys {
+		if v := strings.TrimSpace(q.Get(k)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func parsePositiveFloatParam(q url.Values, keys ...string) *float64 {
+	raw := firstQueryValue(q, keys...)
+	if raw == "" {
+		return nil
+	}
+	if v, err := strconv.ParseFloat(raw, 64); err == nil && v > 0 {
+		return &v
+	}
+	return nil
+}
+
+func parsePositiveIntParam(q url.Values, keys ...string) *int {
+	raw := firstQueryValue(q, keys...)
+	if raw == "" {
+		return nil
+	}
+	if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+		return &v
+	}
+	return nil
+}
+
+func parseShutterParam(q url.Values, keys ...string) *float64 {
+	raw := firstQueryValue(q, keys...)
+	if raw == "" {
+		return nil
+	}
+	if sec, ok := index.ParseShutterSeconds(raw); ok {
+		return &sec
+	}
+	return nil
+}
+
 func parseFilter(r *http.Request) index.Filter {
 	q := r.URL.Query()
 	f := index.Filter{
-		Query:    q.Get("q"),
-		Flag:     q.Get("flag"),
-		Label:    q.Get("label"),
-		Keywords: q["keyword"],
-		Kind:     strings.Join(q["kind"], ","),
-		Folder:   q.Get("folder"),
-		Sort:     q.Get("sort"),
-		Dir:      q.Get("dir"),
+		Query:          q.Get("q"),
+		Flag:           q.Get("flag"),
+		Label:          q.Get("label"),
+		Keywords:       q["keyword"],
+		Kind:           strings.Join(q["kind"], ","),
+		Folder:         q.Get("folder"),
+		Camera:         firstQueryValue(q, "camera"),
+		Lens:           firstQueryValue(q, "lens"),
+		FocalLength:    parsePositiveFloatParam(q, "focalLength"),
+		FocalMin:       parsePositiveFloatParam(q, "focalLengthMin", "focalMin"),
+		FocalMax:       parsePositiveFloatParam(q, "focalLengthMax", "focalMax"),
+		FNumber:        parsePositiveFloatParam(q, "fNumber", "aperture"),
+		FNumberMin:     parsePositiveFloatParam(q, "fNumberMin", "apertureMin"),
+		FNumberMax:     parsePositiveFloatParam(q, "fNumberMax", "apertureMax"),
+		ISO:            parsePositiveIntParam(q, "iso"),
+		ISOMin:         parsePositiveIntParam(q, "isoMin"),
+		ISOMax:         parsePositiveIntParam(q, "isoMax"),
+		ShutterSpeed:   firstQueryValue(q, "shutterSpeed", "shutter"),
+		ShutterMin:     parseShutterParam(q, "shutterMin", "shutterSpeedMin"),
+		ShutterMax:     parseShutterParam(q, "shutterMax", "shutterSpeedMax"),
+		CapturedAfter:  firstQueryValue(q, "capturedAfter"),
+		CapturedBefore: firstQueryValue(q, "capturedBefore"),
+		Sort:           q.Get("sort"),
+		Dir:            q.Get("dir"),
 	}
 	if v := strings.TrimSpace(q.Get("rating")); v != "" {
 		if strings.EqualFold(v, "unrated") {
@@ -674,6 +736,15 @@ func (s *Server) handleAssetsCount(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handleAssetsFacets(w http.ResponseWriter, r *http.Request) {
+	facets, err := s.idx.Facets(r.Context(), parseFilter(r))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, facets)
+}
+
 func (s *Server) handleAssetsRange(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	offset, _ := strconv.Atoi(q.Get("offset"))
@@ -686,7 +757,11 @@ func (s *Server) handleAssetsRange(w http.ResponseWriter, r *http.Request) {
 	}
 	fields := strings.ToLower(strings.TrimSpace(q.Get("fields")))
 
-	items, total, err := s.idx.Range(r.Context(), parseFilter(r), offset, limit)
+	f := parseFilter(r)
+	if fields == "grid" {
+		f.OmitFullEXIF = true
+	}
+	items, total, err := s.idx.Range(r.Context(), f, offset, limit)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -732,7 +807,9 @@ func (s *Server) handleAssetsList(w http.ResponseWriter, r *http.Request) {
 	}
 	fields := strings.ToLower(strings.TrimSpace(q.Get("fields")))
 
-	items, nextCursor, total, err := s.idx.ListCursor(r.Context(), parseFilter(r), cursor, limit)
+	f := parseFilter(r)
+	f.OmitFullEXIF = true
+	items, nextCursor, total, err := s.idx.ListCursor(r.Context(), f, cursor, limit)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return

@@ -103,7 +103,8 @@ type fileStamp struct {
 	mtimeNs        int64
 	sidecarMtimeNs int64
 	// thumbStamp is sidecar.EditThumbnailStamp: the asset's edited preview.
-	thumbStamp int64
+	thumbStamp  int64
+	exifVersion int
 }
 
 // sidecarView is what the index projects out of an asset's .edits sidecar.
@@ -130,6 +131,7 @@ type assetRow struct {
 	hasGainMap            bool
 	capturedAt            string
 	exifJSON              string
+	exif                  indexedEXIF
 	sidecar               sidecarView
 	// known is true when the asset was indexed before this scan; prev is the
 	// stamp the index held for it.
@@ -231,6 +233,7 @@ func (idx *Index) ScanFolder(ctx context.Context, fc config.FolderConfig) error 
 			mtimeNs:        info.ModTime().UTC().UnixNano(),
 			sidecarMtimeNs: sidecar.ChangeStamp(fc.Path, sidecarRoot, relPosix),
 			thumbStamp:     thumbs[relPosix],
+			exifVersion:    currentEXIFVersion,
 		}
 		cur, indexed := known[assetID]
 		if indexed && cur == stamp {
@@ -318,7 +321,7 @@ const (
 // knownStamps loads the stamp of every indexed file of one folder.
 func (idx *Index) knownStamps(ctx context.Context, folderID string) (map[string]fileStamp, error) {
 	rows, err := idx.db.QueryContext(ctx, `
-		SELECT a.id, a.size_bytes, a.mtime_ns, a.sidecar_mtime_ns, COALESCE(s.thumb_stamp, 0)
+		SELECT a.id, a.size_bytes, a.mtime_ns, a.sidecar_mtime_ns, COALESCE(s.thumb_stamp, 0), a.exif_version
 		FROM assets a LEFT JOIN asset_feed_state s ON s.asset_id = a.id
 		WHERE a.folder_id = ?`, folderID)
 	if err != nil {
@@ -331,7 +334,7 @@ func (idx *Index) knownStamps(ctx context.Context, folderID string) (map[string]
 			id string
 			st fileStamp
 		)
-		if err := rows.Scan(&id, &st.sizeBytes, &st.mtimeNs, &st.sidecarMtimeNs, &st.thumbStamp); err != nil {
+		if err := rows.Scan(&id, &st.sizeBytes, &st.mtimeNs, &st.sidecarMtimeNs, &st.thumbStamp, &st.exifVersion); err != nil {
 			return nil, err
 		}
 		out[id] = st
@@ -408,6 +411,7 @@ func (idx *Index) buildRow(
 		hasGainMap:  probe.HasGainMap,
 		capturedAt:  capturedAt,
 		exifJSON:    exifJSON,
+		exif:        extractIndexedEXIF(exifMeta.Fields),
 		sidecar:     idx.readSidecarView(fc.Path, sidecarRoot, relPosix),
 	}
 }
@@ -460,13 +464,18 @@ func (idx *Index) upsertRows(ctx context.Context, fc config.FolderConfig, sideca
 			row.stamp.thumbStamp = sidecar.EditThumbnailStamp(sidecarRoot, row.relPosix)
 		}
 		sc := row.sidecar
+		ex := row.exif
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO assets(
 				id, folder_id, rel_path, name, kind, mime_type, size_bytes, mtime_ns,
 				content_hash, source_revision, width, height, orientation, has_gain_map,
 				captured_at, imported_at, edited_at, rating, flag, color_label,
-				edited_by_hdrtoys, exif_json, sidecar_mtime_ns
-			) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				edited_by_hdrtoys, exif_json,
+				camera_make, camera_model, camera_label, lens_model,
+				focal_length_mm, focal_length_35mm, f_number, iso,
+				exposure_time_sec, shutter_speed, exposure_bias, exif_version,
+				sidecar_mtime_ns
+			) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(id) DO UPDATE SET
 				kind = excluded.kind,
 				size_bytes = excluded.size_bytes,
@@ -484,10 +493,26 @@ func (idx *Index) upsertRows(ctx context.Context, fc config.FolderConfig, sideca
 				color_label = excluded.color_label,
 				edited_by_hdrtoys = excluded.edited_by_hdrtoys,
 				exif_json = excluded.exif_json,
+				camera_make = excluded.camera_make,
+				camera_model = excluded.camera_model,
+				camera_label = excluded.camera_label,
+				lens_model = excluded.lens_model,
+				focal_length_mm = excluded.focal_length_mm,
+				focal_length_35mm = excluded.focal_length_35mm,
+				f_number = excluded.f_number,
+				iso = excluded.iso,
+				exposure_time_sec = excluded.exposure_time_sec,
+				shutter_speed = excluded.shutter_speed,
+				exposure_bias = excluded.exposure_bias,
+				exif_version = excluded.exif_version,
 				sidecar_mtime_ns = excluded.sidecar_mtime_ns`,
 			row.id, fc.ID, row.relPosix, filepath.Base(row.absPath), formats.AssetKind(row.absPath, row.hasGainMap), formats.MIME(row.absPath),
 			row.stamp.sizeBytes, row.stamp.mtimeNs, sc.hash, row.sourceRev, row.width, row.height, row.orientation, boolInt(row.hasGainMap),
-			row.capturedAt, nowStr, sc.editedAt, sc.rating, sc.flag, sc.label, boolInt(sc.edited), row.exifJSON, row.stamp.sidecarMtimeNs,
+			row.capturedAt, nowStr, sc.editedAt, sc.rating, sc.flag, sc.label, boolInt(sc.edited), row.exifJSON,
+			ex.CameraMake, ex.CameraModel, ex.CameraLabel, ex.LensModel,
+			ex.FocalLengthMM, ex.FocalLength35MM, ex.FNumber, ex.ISO,
+			ex.ExposureTimeSec, ex.ShutterSpeed, ex.ExposureBias, currentEXIFVersion,
+			row.stamp.sidecarMtimeNs,
 		); err != nil {
 			return nil, 0, fmt.Errorf("index %s: %w", row.relPosix, err)
 		}

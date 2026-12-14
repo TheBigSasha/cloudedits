@@ -22,10 +22,10 @@ components:
     Sort:
       name: sort
       in: query
-      description: Sort field, optionally with a direction suffix (`name_asc`, `rating_desc`).
+      description: Sort field, optionally with a direction suffix (`name_asc`, `rating_desc`, `focalLength_asc`).
       schema:
         type: string
-        pattern: "^(captured|imported|edited|name|rating)(_asc|_desc)?$"
+        pattern: "^(captured|imported|edited|name|rating|camera|lens|focalLength|aperture|iso|shutterSpeed)(_asc|_desc)?$"
     Dir:
       name: dir
       in: query
@@ -53,6 +53,102 @@ components:
         type: array
         items:
           type: string
+    Camera:
+      name: camera
+      in: query
+      description: Exact camera label or model match (case-insensitive).
+      schema:
+        type: string
+    Lens:
+      name: lens
+      in: query
+      description: Exact lens model match (case-insensitive).
+      schema:
+        type: string
+    FocalLength:
+      name: focalLength
+      in: query
+      description: Exact focal length in mm (within +/- 0.5 mm).
+      schema:
+        type: number
+    FocalMin:
+      name: focalMin
+      in: query
+      description: Minimum focal length in mm (also accepted as `focalLengthMin`).
+      schema:
+        type: number
+    FocalMax:
+      name: focalMax
+      in: query
+      description: Maximum focal length in mm (also accepted as `focalLengthMax`).
+      schema:
+        type: number
+    FNumber:
+      name: fNumber
+      in: query
+      description: Exact aperture f-number (also accepted as `aperture`).
+      schema:
+        type: number
+    ApertureMin:
+      name: apertureMin
+      in: query
+      description: Minimum aperture f-number (also accepted as `fNumberMin`).
+      schema:
+        type: number
+    ApertureMax:
+      name: apertureMax
+      in: query
+      description: Maximum aperture f-number (also accepted as `fNumberMax`).
+      schema:
+        type: number
+    ISO:
+      name: iso
+      in: query
+      description: Exact ISO sensitivity.
+      schema:
+        type: integer
+    ISOMin:
+      name: isoMin
+      in: query
+      description: Minimum ISO sensitivity.
+      schema:
+        type: integer
+    ISOMax:
+      name: isoMax
+      in: query
+      description: Maximum ISO sensitivity.
+      schema:
+        type: integer
+    ShutterSpeed:
+      name: shutterSpeed
+      in: query
+      description: Exact shutter speed (`1/500`, `1/500s`, `2s`, or seconds).
+      schema:
+        type: string
+    ShutterMin:
+      name: shutterMin
+      in: query
+      description: Minimum exposure duration in seconds (also accepts fraction string).
+      schema:
+        type: string
+    ShutterMax:
+      name: shutterMax
+      in: query
+      description: Maximum exposure duration in seconds (also accepts fraction string).
+      schema:
+        type: string
+    CapturedAfter:
+      name: capturedAfter
+      in: query
+      description: Minimum capture timestamp (ISO-8601 / RFC3339).
+      schema:
+        type: string
+    CapturedBefore:
+      name: capturedBefore
+      in: query
+      description: Maximum capture timestamp (ISO-8601 / RFC3339).
+      schema:
+        type: string
   schemas:
     CapabilitiesResponse:
       type: object
@@ -192,6 +288,65 @@ components:
           type: boolean
         thumbnailUrl:
           type: string
+        exif:
+          $ref: "#/components/schemas/EXIFSummary"
+    EXIFSummary:
+      type: object
+      description: Compact indexed EXIF summary carried on GridAsset rows.
+      properties:
+        make:
+          type: string
+        model:
+          type: string
+        camera:
+          type: string
+        lensModel:
+          type: string
+        focalLength:
+          type: number
+        focalLength35:
+          type: integer
+        fNumber:
+          type: number
+        iso:
+          type: integer
+        exposureTime:
+          type: number
+        shutterSpeed:
+          type: string
+        exposureBias:
+          type: number
+    EXIFFacetsResponse:
+      type: object
+      description: Distinct indexed EXIF facet values for filter dropdowns.
+      required: [cameras, lenses, focalLengths, fNumbers, isos, shutterSpeeds, total]
+      properties:
+        cameras:
+          type: array
+          items:
+            type: string
+        lenses:
+          type: array
+          items:
+            type: string
+        focalLengths:
+          type: array
+          items:
+            type: number
+        fNumbers:
+          type: array
+          items:
+            type: number
+        isos:
+          type: array
+          items:
+            type: integer
+        shutterSpeeds:
+          type: array
+          items:
+            type: string
+        total:
+          type: integer
         rawUrl:
           type: string
         recipeUrl:
@@ -238,6 +393,65 @@ components:
           type: boolean
         thumbnailUrl:
           type: string
+        exif:
+          $ref: "#/components/schemas/EXIFSummary"
+    EXIFSummary:
+      type: object
+      description: Compact indexed EXIF summary carried on GridAsset rows.
+      properties:
+        make:
+          type: string
+        model:
+          type: string
+        camera:
+          type: string
+        lensModel:
+          type: string
+        focalLength:
+          type: number
+        focalLength35:
+          type: integer
+        fNumber:
+          type: number
+        iso:
+          type: integer
+        exposureTime:
+          type: number
+        shutterSpeed:
+          type: string
+        exposureBias:
+          type: number
+    EXIFFacetsResponse:
+      type: object
+      description: Distinct indexed EXIF facet values for filter dropdowns.
+      required: [cameras, lenses, focalLengths, fNumbers, isos, shutterSpeeds, total]
+      properties:
+        cameras:
+          type: array
+          items:
+            type: string
+        lenses:
+          type: array
+          items:
+            type: string
+        focalLengths:
+          type: array
+          items:
+            type: number
+        fNumbers:
+          type: array
+          items:
+            type: number
+        isos:
+          type: array
+          items:
+            type: integer
+        shutterSpeeds:
+          type: array
+          items:
+            type: string
+        total:
+          type: integer
     ErrorResponse:
       type: object
       description: Body of every non-2xx JSON response.
@@ -714,9 +928,61 @@ paths:
       summary: Count matching assets
       security:
         - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/Flag"
+        - $ref: "#/components/parameters/Label"
+        - $ref: "#/components/parameters/Kind"
+        - $ref: "#/components/parameters/Camera"
+        - $ref: "#/components/parameters/Lens"
+        - $ref: "#/components/parameters/FocalLength"
+        - $ref: "#/components/parameters/FocalMin"
+        - $ref: "#/components/parameters/FocalMax"
+        - $ref: "#/components/parameters/FNumber"
+        - $ref: "#/components/parameters/ApertureMin"
+        - $ref: "#/components/parameters/ApertureMax"
+        - $ref: "#/components/parameters/ISO"
+        - $ref: "#/components/parameters/ISOMin"
+        - $ref: "#/components/parameters/ISOMax"
+        - $ref: "#/components/parameters/ShutterSpeed"
+        - $ref: "#/components/parameters/ShutterMin"
+        - $ref: "#/components/parameters/ShutterMax"
+        - $ref: "#/components/parameters/CapturedAfter"
+        - $ref: "#/components/parameters/CapturedBefore"
       responses:
         "200":
           description: Asset count
+  /assets/facets:
+    get:
+      summary: Distinct indexed EXIF facet values across the library or filtered slice
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/Flag"
+        - $ref: "#/components/parameters/Label"
+        - $ref: "#/components/parameters/Kind"
+        - $ref: "#/components/parameters/Camera"
+        - $ref: "#/components/parameters/Lens"
+        - $ref: "#/components/parameters/FocalLength"
+        - $ref: "#/components/parameters/FocalMin"
+        - $ref: "#/components/parameters/FocalMax"
+        - $ref: "#/components/parameters/FNumber"
+        - $ref: "#/components/parameters/ApertureMin"
+        - $ref: "#/components/parameters/ApertureMax"
+        - $ref: "#/components/parameters/ISO"
+        - $ref: "#/components/parameters/ISOMin"
+        - $ref: "#/components/parameters/ISOMax"
+        - $ref: "#/components/parameters/ShutterSpeed"
+        - $ref: "#/components/parameters/ShutterMin"
+        - $ref: "#/components/parameters/ShutterMax"
+        - $ref: "#/components/parameters/CapturedAfter"
+        - $ref: "#/components/parameters/CapturedBefore"
+      responses:
+        "200":
+          description: Distinct EXIF facet lists
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EXIFFacetsResponse"
   /assets/range:
     get:
       summary: Fetch an offset/limit slice of assets
@@ -743,6 +1009,22 @@ paths:
         - $ref: "#/components/parameters/Flag"
         - $ref: "#/components/parameters/Label"
         - $ref: "#/components/parameters/Kind"
+        - $ref: "#/components/parameters/Camera"
+        - $ref: "#/components/parameters/Lens"
+        - $ref: "#/components/parameters/FocalLength"
+        - $ref: "#/components/parameters/FocalMin"
+        - $ref: "#/components/parameters/FocalMax"
+        - $ref: "#/components/parameters/FNumber"
+        - $ref: "#/components/parameters/ApertureMin"
+        - $ref: "#/components/parameters/ApertureMax"
+        - $ref: "#/components/parameters/ISO"
+        - $ref: "#/components/parameters/ISOMin"
+        - $ref: "#/components/parameters/ISOMax"
+        - $ref: "#/components/parameters/ShutterSpeed"
+        - $ref: "#/components/parameters/ShutterMin"
+        - $ref: "#/components/parameters/ShutterMax"
+        - $ref: "#/components/parameters/CapturedAfter"
+        - $ref: "#/components/parameters/CapturedBefore"
       responses:
         "200":
           description: Range slice (`{ total, exact, offset, limit, assets[] }`; items are GridAsset when `fields=grid`)
