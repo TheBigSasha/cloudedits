@@ -101,6 +101,8 @@ func run(args []string) int {
 		return cmdDockerInit(rest)
 	case "service":
 		return cmdService(rest)
+	case "update":
+		return cmdUpdate(rest)
 	case "gui":
 		return cmdGUI(rest)
 	case "version", "--version", "-v":
@@ -125,6 +127,7 @@ Commands:
   setup        Configure photo folders, join the tailnet, optionally --install-service (--json)
   serve        Run the Remote Library HTTP API v1 server (--listen or --tsnet)
   service      Keep serve running at login: install | uninstall | status (--json)
+  update       Check for or install signed/verified releases preserving all state (--check, --version, --force, --json)
   status       Show library config, folders, and index summary (--json)
   doctor       Check folders, sidecars, index, tailnet, server, MagicDNS, HTTPS (exit 0/3/4, --json)
   folders      Manage configured photo folders: list | add <dir> | remove <dir|id>
@@ -728,6 +731,11 @@ func cmdServe(args []string) int {
 		defer reloadWG.Done()
 		configReloadLoop(reloadCtx, cfg.DataDir, cliExtra, idx, applyConfig, status, logf)
 	}()
+	reloadWG.Add(1)
+	go func() {
+		defer reloadWG.Done()
+		runAutoUpdateLoop(reloadCtx, cfg.DataDir, apiSrv, status, logf)
+	}()
 	defer func() {
 		cancelReload()
 		reloadWG.Wait()
@@ -839,10 +847,14 @@ func cmdStatus(args []string) int {
 		"sidecarDir":   cfg.SidecarDir,
 		"importDir":    cfg.ImportDir,
 		"exportDir":    cfg.ExportDir,
+		"autoUpdate":   cfg.AutoUpdateEnabled(),
 		"folders":      cfg.Folders,
 		"indexedCount": indexed,
 		"url":          cfg.PublicURL,
 		"tailscaleIp":  cfg.TailscaleIP,
+	}
+	if live := runstate.Observe(cfg.DataDir); live.Update != nil {
+		out["update"] = live.Update
 	}
 	emitOutput(*jsonOut, out, fmt.Sprintf("cloudedits %s | %s | %d folder(s) | %d indexed | sidecars: %s",
 		version, cfg.LibraryName, len(cfg.Folders), indexed, sidecarMode))
@@ -1423,6 +1435,7 @@ type guiState struct {
 	indexed int
 	// serviceName is the service the wizard installs ("" = platform default).
 	serviceName string
+	lastUpdate  *setupui.UpdateState
 }
 
 func (g *guiState) GetConfig() *config.Config {

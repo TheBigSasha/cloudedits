@@ -106,6 +106,20 @@ type Check struct {
 	CheckedAt time.Time `json:"checkedAt"`
 }
 
+// UpdateStatus records the last auto-update check or apply result reported by
+// the running server.
+type UpdateStatus struct {
+	CurrentVersion   string    `json:"currentVersion,omitempty"`
+	AvailableVersion string    `json:"availableVersion,omitempty"`
+	UpdateAvailable  bool      `json:"updateAvailable"`
+	AutoUpdate       bool      `json:"autoUpdate"`
+	State            string    `json:"state,omitempty"` // "idle" | "checking" | "available" | "applying" | "applied" | "skipped" | "error"
+	Detail           string    `json:"detail,omitempty"`
+	ReleaseURL       string    `json:"releaseUrl,omitempty"`
+	CheckedAt        time.Time `json:"checkedAt,omitempty"`
+	AppliedVersion   string    `json:"appliedVersion,omitempty"`
+}
+
 // Status is what the owning process last reported.
 type Status struct {
 	PID         int       `json:"pid"`
@@ -143,6 +157,8 @@ type Status struct {
 	HTTPS *Check `json:"https,omitempty"`
 	// CertNotAfter is the expiry of the certificate the handshake saw.
 	CertNotAfter *time.Time `json:"certNotAfter,omitempty"`
+	// Update is the last auto-update check or apply outcome.
+	Update *UpdateStatus `json:"update,omitempty"`
 }
 
 // StatusPath returns the status file path for dataDir.

@@ -105,12 +105,61 @@ jobs:
           go-version: "1.26"
           cache: true
 
-      - name: Build and smoke-test macOS universal DMG
+      - name: Import macOS Developer ID certificate (when configured)
+        if: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 != '' }}
+        env:
+          P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          EXPLICIT_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
         run: |
-          ./packaging/macos/build-dmg.sh \
-            --version "${{ needs.verify.outputs.version }}" \
-            --out-dir dist-macos \
+          KEYCHAIN_PATH="$RUNNER_TEMP/cloudedits-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
+          CERT_PATH="$RUNNER_TEMP/developer-id.p12"
+
+          printf '%s' "$P12_BASE64" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH" $(security list-keychain -d user | tr -d '"')
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          rm -f "$CERT_PATH"
+
+          IDENTITY="$EXPLICIT_IDENTITY"
+          if [[ -z "$IDENTITY" ]]; then
+            IDENTITY="$(
+              security find-identity -v -p codesigning "$KEYCHAIN_PATH" \
+                | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' \
+                | head -n 1 || true
+            )"
+          fi
+          if [[ -z "$IDENTITY" ]]; then
+            echo "ERROR: MACOS_CERTIFICATE_P12_BASE64 was provided, but no Developer ID Application identity was found after import." >&2
+            exit 1
+          fi
+          echo "MACOS_SIGN_IDENTITY=${IDENTITY}" >> "$GITHUB_ENV"
+          echo "MACOS_SIGNING_KEYCHAIN=${KEYCHAIN_PATH}" >> "$GITHUB_ENV"
+
+      - name: Build and smoke-test macOS universal DMG
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          ARGS=(
+            --version "${{ needs.verify.outputs.version }}"
+            --out-dir dist-macos
             --smoke-test
+          )
+          if [[ -n "${MACOS_SIGN_IDENTITY:-}" ]]; then
+            ARGS+=(--require-signed --sign-identity "$MACOS_SIGN_IDENTITY")
+          fi
+          ./packaging/macos/build-dmg.sh "${ARGS[@]}"
+
+      - name: Clean up temporary signing keychain
+        if: always() && env.MACOS_SIGNING_KEYCHAIN != ''
+        run: |
+          security delete-keychain "$MACOS_SIGNING_KEYCHAIN" || true
 
       - uses: actions/upload-artifact@v4
         with:

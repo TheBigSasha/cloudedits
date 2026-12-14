@@ -73,6 +73,25 @@ type Config struct {
 	// ExportCommand is the external renderer argv for server-side batch
 	// export (see docs/EXPORT_RUNNER.md). Empty disables server export.
 	ExportCommand []string `json:"exportCommand,omitempty"`
+	// AutoUpdate controls whether `cloudedits serve` automatically checks for
+	// and applies signed/verified GitHub Releases in the background while
+	// preserving all local state. Nil defaults to true.
+	AutoUpdate *bool `json:"autoUpdate,omitempty"`
+}
+
+// AutoUpdateEnabled reports whether background auto-updates are enabled.
+// A nil AutoUpdate field defaults to true so existing configs opt in cleanly.
+func (c *Config) AutoUpdateEnabled() bool {
+	if c == nil || c.AutoUpdate == nil {
+		return true
+	}
+	return *c.AutoUpdate
+}
+
+// SetAutoUpdate explicitly enables or disables background auto-updates.
+func (c *Config) SetAutoUpdate(enabled bool) {
+	v := enabled
+	c.AutoUpdate = &v
 }
 
 // SetImportDir validates dir, records it as the import destination, and adds

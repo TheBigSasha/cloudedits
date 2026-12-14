@@ -106,6 +106,28 @@ type Enroller interface {
 	Enroll(ctx context.Context, authKey string, phase func(Phase)) (ConnectResult, error)
 }
 
+// UpdateState is the updater status rendered in the setup UI.
+type UpdateState struct {
+	CurrentVersion   string `json:"currentVersion,omitempty"`
+	AvailableVersion string `json:"availableVersion,omitempty"`
+	UpdateAvailable  bool   `json:"updateAvailable"`
+	AutoUpdate       bool   `json:"autoUpdate"`
+	State            string `json:"state,omitempty"`
+	Detail           string `json:"detail,omitempty"`
+	ReleaseURL       string `json:"releaseUrl,omitempty"`
+	CheckedAt        string `json:"checkedAt,omitempty"`
+	AppliedVersion   string `json:"appliedVersion,omitempty"`
+}
+
+// Updater is optionally implemented by a StateProvider to power the Setup UI
+// version banner, auto-update toggle, and "Check / Update now" controls.
+type Updater interface {
+	Version() string
+	UpdateStatus(ctx context.Context) UpdateState
+	CheckUpdate(ctx context.Context) (UpdateState, error)
+	ApplyUpdate(ctx context.Context) (UpdateState, error)
+}
+
 // connectTimeout bounds one connect job: joining the tailnet plus starting
 // the service.
 const connectTimeout = 3 * time.Minute
@@ -215,7 +237,16 @@ func newMux(sp StateProvider) *http.ServeMux {
 		if srv.Indexed != nil {
 			indexed = *srv.Indexed
 		}
+		var upd UpdateState
+		var ver string
+		if u, ok := sp.(Updater); ok {
+			ver = u.Version()
+			upd = u.UpdateStatus(r.Context())
+		} else {
+			upd = UpdateState{AutoUpdate: cfg.AutoUpdateEnabled(), State: "idle"}
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
+			"version":          ver,
 			"libraryName":      cfg.LibraryName,
 			"hostname":         cfg.Hostname,
 			"folders":          cfg.Folders,
@@ -223,6 +254,8 @@ func newMux(sp StateProvider) *http.ServeMux {
 			"importDir":        cfg.ImportDir,
 			"exportDir":        cfg.ExportDir,
 			"defaultExportDir": defaultExportDirForConfig(cfg),
+			"autoUpdate":       cfg.AutoUpdateEnabled(),
+			"update":           upd,
 			"publicUrl":        pubURL,
 			"indexedCount":     indexed,
 			"qrSvg":            qrSVG,
@@ -381,6 +414,7 @@ func newMux(sp StateProvider) *http.ServeMux {
 			LibraryName string  `json:"libraryName"`
 			ImportDir   *string `json:"importDir"`
 			ExportDir   *string `json:"exportDir"`
+			AutoUpdate  *bool   `json:"autoUpdate"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
@@ -405,6 +439,9 @@ func newMux(sp StateProvider) *http.ServeMux {
 				return
 			}
 		}
+		if req.AutoUpdate != nil {
+			cfg.SetAutoUpdate(*req.AutoUpdate)
+		}
 		if err := sp.SaveConfig(cfg); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
@@ -416,8 +453,37 @@ func newMux(sp StateProvider) *http.ServeMux {
 			"importDir":        cfg.ImportDir,
 			"exportDir":        cfg.ExportDir,
 			"defaultExportDir": defaultExportDirForConfig(cfg),
+			"autoUpdate":       cfg.AutoUpdateEnabled(),
 			"folders":          cfg.Folders,
 		})
+	})
+
+	mux.HandleFunc("POST /api/update/check", func(w http.ResponseWriter, r *http.Request) {
+		u, ok := sp.(Updater)
+		if !ok {
+			writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "updates are not supported in this context"})
+			return
+		}
+		st, err := u.CheckUpdate(r.Context())
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error(), "update": st})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "update": st})
+	})
+
+	mux.HandleFunc("POST /api/update/apply", func(w http.ResponseWriter, r *http.Request) {
+		u, ok := sp.(Updater)
+		if !ok {
+			writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "updates are not supported in this context"})
+			return
+		}
+		st, err := u.ApplyUpdate(r.Context())
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "update": st})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "update": st})
 	})
 
 	mux.HandleFunc("POST /api/pin", func(w http.ResponseWriter, r *http.Request) {

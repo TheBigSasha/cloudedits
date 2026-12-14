@@ -82,6 +82,10 @@ cloudedits folders remove ~/Photos/Trips --json
 cloudedits qr
 cloudedits qr --asset <assetId> --json
 
+# Check for or apply signed/verified updates (preserves all local state and restarts service)
+cloudedits update --check --json
+cloudedits update --json
+
 # Generate Docker Compose bundle
 cloudedits docker-init --folder /volume1/photos --out ./cloudedits-docker --json
 ```

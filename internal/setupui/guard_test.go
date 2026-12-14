@@ -137,6 +137,8 @@ func TestWizardMuxIsFullyGuarded(t *testing.T) {
 		"POST /api/folders/remove",
 		"POST /api/pick-folder",
 		"POST /api/pin",
+		"POST /api/update/apply",
+		"POST /api/update/check",
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("wizard routes = %q, want %q", got, want)
