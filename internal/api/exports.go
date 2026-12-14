@@ -324,6 +324,40 @@ func (m *exportManager) listJobs() []exportJobStatus {
 	return out
 }
 
+func (m *exportManager) activeCount() int {
+	m.mu.Lock()
+	jobs := make([]*exportJob, 0, len(m.jobs))
+	for _, j := range m.jobs {
+		jobs = append(jobs, j)
+	}
+	m.mu.Unlock()
+
+	active := 0
+	for _, j := range jobs {
+		j.mu.Lock()
+		if !j.terminal() {
+			active++
+		}
+		j.mu.Unlock()
+	}
+	return active
+}
+
+// ActiveExportCount reports the number of queued or running server-side batch
+// export jobs.
+func (s *Server) ActiveExportCount() int {
+	if s.exports == nil {
+		return 0
+	}
+	return s.exports.activeCount()
+}
+
+// IsIdleForUpdate reports whether no batch exports or media streams are
+// currently active, so an automatic update can safely apply and restart.
+func (s *Server) IsIdleForUpdate() bool {
+	return s.ActiveExportCount() == 0 && s.activeStreams.Load() == 0
+}
+
 func (s *Server) resolveExportBaseDir() string {
 	if custom := strings.TrimSpace(s.storageOpts().ExportDir); custom != "" {
 		return filepath.Clean(custom)

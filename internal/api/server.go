@@ -87,6 +87,7 @@ type Server struct {
 	activeStreams atomic.Int64
 	storageMu     sync.RWMutex
 	storage       StorageOptions
+	updateStatus  map[string]any
 	ingest        *ingestState
 	exports       *exportManager
 	routes        []RouteSpec
@@ -195,6 +196,35 @@ func (s *Server) Routes() []RouteSpec {
 // ServeHTTP dispatches HTTP requests through the Headers Law wrapper and router.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.handler.ServeHTTP(w, r)
+}
+
+// SetUpdateStatus sets the auto-update status surfaced under
+// /capabilities.caps.autoUpdate. Pass nil to omit it.
+func (s *Server) SetUpdateStatus(st map[string]any) {
+	s.storageMu.Lock()
+	if st == nil {
+		s.updateStatus = nil
+	} else {
+		cp := make(map[string]any, len(st))
+		for k, v := range st {
+			cp[k] = v
+		}
+		s.updateStatus = cp
+	}
+	s.storageMu.Unlock()
+}
+
+func (s *Server) getUpdateStatus() map[string]any {
+	s.storageMu.RLock()
+	defer s.storageMu.RUnlock()
+	if s.updateStatus == nil {
+		return nil
+	}
+	cp := make(map[string]any, len(s.updateStatus))
+	for k, v := range s.updateStatus {
+		cp[k] = v
+	}
+	return cp
 }
 
 func (s *Server) coreRoutes() []RouteSpec {
@@ -522,6 +552,9 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 		"serverExport":      s.serverExportCaps(),
 		"blobs":             []string{"t0", "t1", "t2", "original"},
 		"search":            []string{"q", "rating", "flag", "label", "keyword", "kind", "folder"},
+	}
+	if up := s.getUpdateStatus(); up != nil {
+		caps["autoUpdate"] = up
 	}
 	s.extraCaps(caps)
 
