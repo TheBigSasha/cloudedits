@@ -270,6 +270,10 @@ func cmdSetup(args []string) int {
 	name := fs.String("name", "", "Library display name")
 	dataDir := fs.String("data-dir", config.DefaultDataDir(), "rebuildable index/cache/state directory")
 	sidecarDir := fs.String("sidecar-dir", "", "optional external sidecar directory for :ro mounts")
+	importDir := fs.String("import-dir", "", "optional destination folder for tethered and remote photo uploads")
+	exportDir := fs.String("export-dir", "", "optional destination folder for server-side batch exports (default: <folder>/.hdrtoys/exports)")
+	var exportCmd stringSliceFlag
+	fs.Var(&exportCmd, "export-command", "external export runner command argument (repeatable, or JSON string array)")
 	authKeyStdin := fs.Bool("tailscale-auth-key-stdin", false, "read one-time Tailscale auth key from stdin")
 	ownerUserID := fs.Int64("owner-user-id", 0, "pin the Tailscale numeric UserID authorized as owner (required for tagged auth keys; also CLOUDEDITS_OWNER_USER_ID)")
 	installSvc := fs.Bool("install-service", false, "install and start a per-user service (launchd, systemd --user or a Task Scheduler logon task) that runs serve with this config")
@@ -302,6 +306,23 @@ func cmdSetup(args []string) int {
 			return failOut(*jsonOut, exitStorage, "invalid folder "+f, err)
 		}
 	}
+	if strings.TrimSpace(*importDir) != "" {
+		if err := cfg.SetImportDir(*importDir); err != nil {
+			return failOut(*jsonOut, exitStorage, "invalid import-dir "+*importDir, err)
+		}
+	}
+	if strings.TrimSpace(*exportDir) != "" {
+		if err := cfg.SetExportDir(*exportDir); err != nil {
+			return failOut(*jsonOut, exitStorage, "invalid export-dir "+*exportDir, err)
+		}
+	}
+	if len(exportCmd) > 0 {
+		parsed, err := parseExportCommand(exportCmd)
+		if err != nil {
+			return failOut(*jsonOut, exitUsage, "invalid export-command", err)
+		}
+		cfg.ExportCommand = parsed
+	}
 	if err := config.Save(cfg); err != nil {
 		return failOut(*jsonOut, exitStorage, "save config failed", err)
 	}
@@ -324,8 +345,13 @@ func cmdSetup(args []string) int {
 		"hostname":    cfg.Hostname,
 		"dataDir":     cfg.DataDir,
 		"sidecarDir":  cfg.SidecarDir,
+		"importDir":   cfg.ImportDir,
+		"exportDir":   cfg.ExportDir,
 		"folders":     cfg.Folders,
 		"pinEnabled":  cfg.PINEnabled(),
+	}
+	if len(cfg.ExportCommand) > 0 {
+		res["exportCommand"] = cfg.ExportCommand
 	}
 	code := exitOK
 	var human []string
@@ -431,6 +457,10 @@ func cmdServe(args []string) int {
 	name := fs.String("name", "", "library name override")
 	dataDir := fs.String("data-dir", config.DefaultDataDir(), "rebuildable index/cache/state directory")
 	sidecarDir := fs.String("sidecar-dir", "", "optional external sidecar directory (keeps source folders strictly read-only)")
+	importDir := fs.String("import-dir", strings.TrimSpace(os.Getenv("CLOUDEDITS_IMPORT_DIR")), "optional destination folder for tethered and remote photo uploads")
+	exportDir := fs.String("export-dir", strings.TrimSpace(os.Getenv("CLOUDEDITS_EXPORT_DIR")), "optional destination folder for server-side batch exports (default: <folder>/.hdrtoys/exports)")
+	var exportCmd stringSliceFlag
+	fs.Var(&exportCmd, "export-command", "external export runner command argument (repeatable, or JSON string array; also CLOUDEDITS_EXPORT_COMMAND)")
 	scratchName := fs.String("scratch-name", "", "optional scratch library label advertised in /capabilities")
 	requireToken := fs.Bool("require-token", false, "require Authorization: Bearer token on authenticated endpoints")
 	token := fs.String("token", strings.TrimSpace(os.Getenv("CLOUDEDITS_TOKEN")), "static bearer token (prefer the CLOUDEDITS_TOKEN environment variable: flags are visible to other local users)")
@@ -494,6 +524,42 @@ func cmdServe(args []string) int {
 		if len(cfg.Folders) > before {
 			cliExtra = append(cliExtra, fc)
 		}
+	}
+	cliImportDir := strings.TrimSpace(*importDir)
+	if cliImportDir != "" {
+		before := len(cfg.Folders)
+		if err := cfg.SetImportDir(cliImportDir); err != nil {
+			fmt.Fprintf(os.Stderr, "import-dir %q: %v\n", cliImportDir, err)
+			return exitStorage
+		}
+		if len(cfg.Folders) > before {
+			cliExtra = append(cliExtra, cfg.Folders[len(cfg.Folders)-1])
+		}
+	}
+	cliExportDir := strings.TrimSpace(*exportDir)
+	if cliExportDir != "" {
+		if err := cfg.SetExportDir(cliExportDir); err != nil {
+			fmt.Fprintf(os.Stderr, "export-dir %q: %v\n", cliExportDir, err)
+			return exitStorage
+		}
+	}
+	var cliExportCmd []string
+	if len(exportCmd) > 0 {
+		parsed, err := parseExportCommand(exportCmd)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "export-command: %v\n", err)
+			return exitUsage
+		}
+		cliExportCmd = parsed
+		cfg.ExportCommand = parsed
+	} else if envCmd := strings.TrimSpace(os.Getenv("CLOUDEDITS_EXPORT_COMMAND")); envCmd != "" {
+		parsed, err := parseExportCommand([]string{envCmd})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "CLOUDEDITS_EXPORT_COMMAND: %v\n", err)
+			return exitUsage
+		}
+		cliExportCmd = parsed
+		cfg.ExportCommand = parsed
 	}
 
 	// One process per data dir: it owns the tailnet identity and the index.
@@ -611,6 +677,11 @@ func cmdServe(args []string) int {
 		Thumbs:         thumb.NewService(filepath.Join(cfg.DataDir, "thumbs"), 0),
 		Handoffs:       handoff.NewStore(5 * time.Minute),
 		Gate:           gate,
+		Storage: api.StorageOptions{
+			ImportDir:     cfg.ImportDir,
+			ExportDir:     cfg.ExportDir,
+			ExportCommand: cfg.ExportCommand,
+		},
 	})
 	if err != nil {
 		return fail(exitStorage, "init API server: %v", err)
@@ -634,9 +705,28 @@ func cmdServe(args []string) int {
 	reloadCtx, cancelReload := context.WithCancel(ctx)
 	var reloadWG sync.WaitGroup
 	reloadWG.Add(1)
+	applyGate := gateReloader(gate, cfg)
+	applyConfig := func(next *config.Config) {
+		applyGate(next)
+		storage := api.StorageOptions{
+			ImportDir:     next.ImportDir,
+			ExportDir:     next.ExportDir,
+			ExportCommand: next.ExportCommand,
+		}
+		if cliImportDir != "" {
+			storage.ImportDir = cfg.ImportDir
+		}
+		if cliExportDir != "" {
+			storage.ExportDir = cfg.ExportDir
+		}
+		if len(cliExportCmd) > 0 {
+			storage.ExportCommand = cliExportCmd
+		}
+		apiSrv.SetStorage(storage)
+	}
 	go func() {
 		defer reloadWG.Done()
-		configReloadLoop(reloadCtx, cfg.DataDir, cliExtra, idx, gateReloader(gate, cfg), status, logf)
+		configReloadLoop(reloadCtx, cfg.DataDir, cliExtra, idx, applyConfig, status, logf)
 	}()
 	defer func() {
 		cancelReload()
@@ -747,6 +837,8 @@ func cmdStatus(args []string) int {
 		"dataDir":      cfg.DataDir,
 		"sidecarMode":  sidecarMode,
 		"sidecarDir":   cfg.SidecarDir,
+		"importDir":    cfg.ImportDir,
+		"exportDir":    cfg.ExportDir,
 		"folders":      cfg.Folders,
 		"indexedCount": indexed,
 		"url":          cfg.PublicURL,
@@ -1649,4 +1741,34 @@ func failOut(asJSON bool, code int, msg string, err error) int {
 		_, _ = io.WriteString(os.Stderr, "ERROR: "+detail+"\n")
 	}
 	return code
+}
+
+// parseExportCommand parses a repeatable --export-command flag (or a single
+// JSON string array / whitespace-delimited command line).
+func parseExportCommand(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	if len(raw) == 1 {
+		s := strings.TrimSpace(raw[0])
+		if strings.HasPrefix(s, "[") {
+			var argv []string
+			if err := json.Unmarshal([]byte(s), &argv); err != nil {
+				return nil, fmt.Errorf("parse JSON command array: %w", err)
+			}
+			if len(argv) == 0 || strings.TrimSpace(argv[0]) == "" {
+				return nil, errors.New("command array must not be empty")
+			}
+			return argv, nil
+		}
+		if fields := strings.Fields(s); len(fields) > 0 {
+			return fields, nil
+		}
+		return nil, errors.New("empty command")
+	}
+	out := append([]string(nil), raw...)
+	if strings.TrimSpace(out[0]) == "" {
+		return nil, errors.New("empty command executable")
+	}
+	return out, nil
 }

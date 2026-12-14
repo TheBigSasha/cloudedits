@@ -124,7 +124,15 @@ func TestLiveResponsesMatchOpenAPI(t *testing.T) {
 		if method != http.MethodGet {
 			continue
 		}
-		target := strings.NewReplacer("{id}", assetID, "{variantId}", "no-such-variant", "{channel}", "depth").Replace(path)
+		target := strings.NewReplacer(
+			"{id}", assetID,
+			"{variantId}", "no-such-variant",
+			"{channel}", "depth",
+			"{presetId}", "no-such-preset",
+			"{importId}", "no-such-import",
+			"{jobId}", "no-such-job",
+			"{index}", "0",
+		).Replace(path)
 		rec := do(method, target)
 		if code := rec.Result().Status[:3]; !doc.ops[key][code] {
 			t.Errorf("%s -> %s, documented codes are %v", key, code, sortedKeys(doc.ops[key]))

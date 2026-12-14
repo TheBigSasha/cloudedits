@@ -44,8 +44,8 @@ const (
 	// corsAllowHeaders lists every non-safelisted request header a browser
 	// client may attach. A header missing here fails the CORS preflight, so
 	// the request never reaches its handler.
-	corsAllowHeaders = "Authorization, Content-Type, Range, If-Range, If-None-Match, Idempotency-Key, " +
-		"X-HDRT-Profile, X-HDRT-Source-Revision, X-HDRT-Edit-Revision, " +
+	corsAllowHeaders = "Authorization, Content-Type, Range, If-Range, If-Match, If-None-Match, Idempotency-Key, " +
+		"X-Content-SHA256, X-HDRT-Profile, X-HDRT-Source-Revision, X-HDRT-Edit-Revision, " +
 		"X-HDRToys-Client, X-HDRToys-Image-Id, X-HDRToys-Render-Id, " +
 		"X-HDRToys-Variant-Id, X-HDRToys-Channel, X-HDRToys-Filename, X-HDRToys-Schema-Version"
 )
@@ -68,6 +68,7 @@ type Options struct {
 	Gate       *auth.Gate
 	Authorizer auth.Authorizer
 	Clock      *hlc.Clock
+	Storage    StorageOptions
 }
 
 // Server serves the hdr.toys Remote Library HTTP API v1.
@@ -84,6 +85,10 @@ type Server struct {
 	origins       *originPolicy
 	streamSem     chan struct{}
 	activeStreams atomic.Int64
+	storageMu     sync.RWMutex
+	storage       StorageOptions
+	ingest        *ingestState
+	exports       *exportManager
 	routes        []RouteSpec
 	mux           *http.ServeMux
 	handler       http.Handler
@@ -141,6 +146,13 @@ func New(opts Options) (*Server, error) {
 		clock:     opts.Clock,
 		v1Clock:   hlc.NewClock("v1", func() time.Time { return time.UnixMilli(1) }),
 		streamSem: make(chan struct{}, maxConcurrentStreams),
+		storage: StorageOptions{
+			ImportDir:     opts.Storage.ImportDir,
+			ExportDir:     opts.Storage.ExportDir,
+			ExportCommand: append([]string(nil), opts.Storage.ExportCommand...),
+		},
+		ingest:  newIngestState(),
+		exports: newExportManager(),
 	}
 
 	routes := s.coreRoutes()
@@ -216,6 +228,24 @@ func (s *Server) coreRoutes() []RouteSpec {
 
 		{Method: http.MethodPost, Pattern: "/handoff", Auth: auth.AuthAuthenticated, Permission: auth.PermHandoffCreate, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 25, Handler: s.handleCreateHandoff},
 		{Method: http.MethodGet, Pattern: "/handoff/{id}", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 25, Handler: s.handleGetHandoff},
+
+		{Method: http.MethodPost, Pattern: "/imports", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 80, Handler: s.handleCreateImport},
+		{Method: http.MethodGet, Pattern: "/imports/{importId}", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 30, Handler: s.handleGetImport},
+		{Method: http.MethodPut, Pattern: "/imports/{importId}/items/{clientId}", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 500, Handler: s.handlePutImportItem},
+		{Method: http.MethodPut, Pattern: "/imports/{importId}/items/{clientId}/recipe", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 50, Handler: s.handlePutImportRecipe},
+
+		{Method: http.MethodPost, Pattern: "/exports/batch", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 120, Handler: s.handleCreateExportBatch},
+		{Method: http.MethodGet, Pattern: "/exports", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 30, Handler: s.handleListExports},
+		{Method: http.MethodGet, Pattern: "/exports/{jobId}", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 30, Handler: s.handleGetExport},
+		{Method: http.MethodDelete, Pattern: "/exports/{jobId}", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 50, Handler: s.handleDeleteExport},
+		{Method: http.MethodGet, Pattern: "/exports/{jobId}/events", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 50, Handler: s.handleExportEvents},
+		{Method: http.MethodGet, Pattern: "/exports/{jobId}/items/{index}/file", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 80, Handler: s.handleGetExportItemFile},
+		{Method: http.MethodGet, Pattern: "/exports/{jobId}/archive", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 250, Handler: s.handleGetExportArchive},
+
+		{Method: http.MethodGet, Pattern: "/presets", Auth: auth.AuthAuthenticated, Permission: auth.PermLibraryRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 40, Handler: s.handleListPresets},
+		{Method: http.MethodGet, Pattern: "/presets/{presetId}", Auth: auth.AuthAuthenticated, Permission: auth.PermLibraryRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 30, Handler: s.handleGetPreset},
+		{Method: http.MethodPut, Pattern: "/presets/{presetId}", Auth: auth.AuthAuthenticated, Permission: auth.PermEditsWrite, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 50, Handler: s.handlePutPreset},
+		{Method: http.MethodDelete, Pattern: "/presets/{presetId}", Auth: auth.AuthAuthenticated, Permission: auth.PermEditsWrite, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 50, Handler: s.handleDeletePreset},
 	}
 }
 
@@ -487,6 +517,9 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 		"originals":         "ranged",
 		"handoff":           true,
 		"acceptsRenders":    true,
+		"presets":           true,
+		"ingest":            s.ingestCaps(),
+		"serverExport":      s.serverExportCaps(),
 		"blobs":             []string{"t0", "t1", "t2", "original"},
 		"search":            []string{"q", "rating", "flag", "label", "keyword", "kind", "folder"},
 	}
@@ -519,6 +552,8 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 			"maxEditThumbnailBytes": maxEditThumbnailBytes,
 			"maxAuxChannelBytes":    MaxAuxChannelBytes,
 			"maxRenderBytes":        maxRenderBytes,
+			"maxImportBatch":        maxImportBatch,
+			"maxExportBatch":        maxExportBatch,
 		},
 		"library": lib,
 	})

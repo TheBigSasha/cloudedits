@@ -10,6 +10,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -215,16 +216,19 @@ func newMux(sp StateProvider) *http.ServeMux {
 			indexed = *srv.Indexed
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"libraryName":  cfg.LibraryName,
-			"hostname":     cfg.Hostname,
-			"folders":      cfg.Folders,
-			"sidecarDir":   cfg.SidecarDir,
-			"publicUrl":    pubURL,
-			"indexedCount": indexed,
-			"qrSvg":        qrSVG,
-			"pinEnabled":   cfg.PINEnabled(),
-			"server":       srv,
-			"connect":      job.snapshot(),
+			"libraryName":      cfg.LibraryName,
+			"hostname":         cfg.Hostname,
+			"folders":          cfg.Folders,
+			"sidecarDir":       cfg.SidecarDir,
+			"importDir":        cfg.ImportDir,
+			"exportDir":        cfg.ExportDir,
+			"defaultExportDir": defaultExportDirForConfig(cfg),
+			"publicUrl":        pubURL,
+			"indexedCount":     indexed,
+			"qrSvg":            qrSVG,
+			"pinEnabled":       cfg.PINEnabled(),
+			"server":           srv,
+			"connect":          job.snapshot(),
 		})
 	})
 
@@ -373,8 +377,10 @@ func newMux(sp StateProvider) *http.ServeMux {
 
 	mux.HandleFunc("POST /api/config", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			Hostname    string `json:"hostname"`
-			LibraryName string `json:"libraryName"`
+			Hostname    string  `json:"hostname"`
+			LibraryName string  `json:"libraryName"`
+			ImportDir   *string `json:"importDir"`
+			ExportDir   *string `json:"exportDir"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
@@ -387,14 +393,30 @@ func newMux(sp StateProvider) *http.ServeMux {
 		if n := strings.TrimSpace(req.LibraryName); n != "" {
 			cfg.LibraryName = n
 		}
+		if req.ImportDir != nil {
+			if err := cfg.SetImportDir(*req.ImportDir); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+		}
+		if req.ExportDir != nil {
+			if err := cfg.SetExportDir(*req.ExportDir); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+		}
 		if err := sp.SaveConfig(cfg); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
 		sp.ConfigChanged(r.Context())
 		writeJSON(w, http.StatusOK, map[string]any{
-			"hostname":    cfg.Hostname,
-			"libraryName": cfg.LibraryName,
+			"hostname":         cfg.Hostname,
+			"libraryName":      cfg.LibraryName,
+			"importDir":        cfg.ImportDir,
+			"exportDir":        cfg.ExportDir,
+			"defaultExportDir": defaultExportDirForConfig(cfg),
+			"folders":          cfg.Folders,
 		})
 	})
 
@@ -439,4 +461,15 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func defaultExportDirForConfig(cfg *config.Config) string {
+	if cfg == nil || len(cfg.Folders) == 0 {
+		return ".hdrtoys/exports"
+	}
+	f := cfg.Folders[0]
+	if strings.TrimSpace(cfg.SidecarDir) != "" {
+		return filepath.Join(cfg.SidecarDir, f.ID, "exports")
+	}
+	return filepath.Join(f.Path, ".hdrtoys", "exports")
 }
