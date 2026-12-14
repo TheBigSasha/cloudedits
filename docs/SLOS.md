@@ -57,8 +57,8 @@ Each endpoint's SLO is derived in two steps:
 | `GET /imports/{importId}` | In-memory session snapshot under RLock; zero disk I/O | 2 ms | 0.02 ms | **2 ms** |
 | `PUT /imports/{importId}/items/{clientId}` | Streaming SHA-256 + atomic temp/fsync/rename + header-only EXIF probe + SQLite insert + journal | 60 ms | 22.94 ms | **45 ms** |
 | `PUT /imports/{importId}/items/{clientId}/recipe` | In-memory provisional recipe bind (or atomic sidecar write once committed) | 10 ms | 0.09 ms | **4 ms** |
-| `POST /exports/batch` | Asset PK lookup + JSON job manifest write + async worker spawn (non-blocking) | 20 ms | 1.77 ms | **10 ms** |
-| `GET /exports` | In-memory job map snapshot under RLock; zero disk I/O | 2 ms | 0.02 ms | **2 ms** |
+| `POST /exports/batch` | Asset PK lookup + JSON job manifest write + SQLite WAL persist + async worker spawn | 20 ms | 1.90 ms | **10 ms** |
+| `GET /exports` | In-memory snapshot (or indexed SQLite `idx_export_items_asset_created` lookup when `?assetId=` is set) | 5 ms | 0.19 ms | **2 ms** |
 | `GET /exports/{jobId}` | In-memory job state snapshot under RLock; zero disk I/O | 2 ms | 0.01 ms | **2 ms** |
 | `DELETE /exports/{jobId}` | In-memory cancel signal + state update; zero disk I/O | 5 ms | 0.02 ms | **3 ms** |
 | `GET /exports/{jobId}/events` | SSE initial snapshot flush (TTFB); zero disk I/O | 5 ms | 0.16 ms | **3 ms** |

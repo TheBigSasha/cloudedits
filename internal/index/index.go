@@ -673,7 +673,10 @@ CREATE INDEX IF NOT EXISTS idx_keywords_kw ON asset_keywords(keyword, asset_id);
 	if _, err := db.Exec(ddl); err != nil {
 		return err
 	}
-	return migrateEXIFSchema(db)
+	if err := migrateEXIFSchema(db); err != nil {
+		return err
+	}
+	return migrateExportsSchema(db)
 }
 
 func buildWhere(f Filter) (clause string, args []any) {

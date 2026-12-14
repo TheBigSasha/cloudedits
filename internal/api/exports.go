@@ -59,34 +59,40 @@ type exportProbeState struct {
 }
 
 type exportThroughput struct {
-	BytesPerSec float64 `json:"bytesPerSec"`
-	ItemsPerSec float64 `json:"itemsPerSec"`
+	BytesPerSec      float64 `json:"bytesPerSec"`
+	ItemsPerSec      float64 `json:"itemsPerSec"`
+	ImagesPerSec     float64 `json:"imagesPerSec"`
+	MegapixelsPerSec float64 `json:"megapixelsPerSec"`
 }
 
 type exportItemStatus struct {
-	Index      int    `json:"index"`
-	ID         string `json:"id"`
-	VariantID  string `json:"variantId,omitempty"`
-	Status     string `json:"status"`
-	OutputName string `json:"outputName,omitempty"`
-	Bytes      int64  `json:"bytes,omitempty"`
-	Error      string `json:"error,omitempty"`
+	Index      int     `json:"index"`
+	ID         string  `json:"id"`
+	AssetID    string  `json:"assetId,omitempty"`
+	VariantID  string  `json:"variantId,omitempty"`
+	Status     string  `json:"status"`
+	OutputName string  `json:"outputName,omitempty"`
+	Bytes      int64   `json:"bytes,omitempty"`
+	Megapixels float64 `json:"megapixels,omitempty"`
+	Error      string  `json:"error,omitempty"`
 }
 
 type exportJobStatus struct {
-	JobID        string             `json:"jobId"`
-	Status       string             `json:"status"`
-	Total        int                `json:"total"`
-	Completed    int                `json:"completed"`
-	Failed       int                `json:"failed"`
-	BytesWritten int64              `json:"bytesWritten"`
-	Throughput   exportThroughput   `json:"throughput"`
-	CreatedAt    string             `json:"createdAt"`
-	StartedAt    string             `json:"startedAt,omitempty"`
-	FinishedAt   string             `json:"finishedAt,omitempty"`
-	ExportDir    string             `json:"exportDir"`
-	Error        string             `json:"error,omitempty"`
-	Items        []exportItemStatus `json:"items,omitempty"`
+	JobID             string                 `json:"jobId"`
+	Status            string                 `json:"status"`
+	Total             int                    `json:"total"`
+	Completed         int                    `json:"completed"`
+	Failed            int                    `json:"failed"`
+	BytesWritten      int64                  `json:"bytesWritten"`
+	MegapixelsWritten float64                `json:"megapixelsWritten,omitempty"`
+	Throughput        exportThroughput       `json:"throughput"`
+	Options           *exportManifestOptions `json:"options,omitempty"`
+	CreatedAt         string                 `json:"createdAt"`
+	StartedAt         string                 `json:"startedAt,omitempty"`
+	FinishedAt        string                 `json:"finishedAt,omitempty"`
+	ExportDir         string                 `json:"exportDir"`
+	Error             string                 `json:"error,omitempty"`
+	Items             []exportItemStatus     `json:"items,omitempty"`
 }
 
 type exportEvent struct {
@@ -95,24 +101,28 @@ type exportEvent struct {
 }
 
 type exportJob struct {
-	mu           sync.Mutex
-	id           string
-	status       string
-	total        int
-	completed    int
-	failed       int
-	bytesWritten int64
-	createdAt    time.Time
-	startedAt    time.Time
-	finishedAt   time.Time
-	exportDir    string
-	manifestPath string
-	recipesDir   string
-	errMsg       string
-	items        []exportItemStatus
-	cancelled    bool
-	cmd          *exec.Cmd
-	subs         map[chan exportEvent]struct{}
+	mu                sync.Mutex
+	id                string
+	status            string
+	total             int
+	completed         int
+	failed            int
+	bytesWritten      int64
+	megapixelsWritten float64
+	options           exportManifestOptions
+	persistedTP       exportThroughput
+	hasPersistedTP    bool
+	createdAt         time.Time
+	startedAt         time.Time
+	finishedAt        time.Time
+	exportDir         string
+	manifestPath      string
+	recipesDir        string
+	errMsg            string
+	items             []exportItemStatus
+	cancelled         bool
+	cmd               *exec.Cmd
+	subs              map[chan exportEvent]struct{}
 }
 
 func (j *exportJob) terminal() bool {
@@ -121,15 +131,20 @@ func (j *exportJob) terminal() bool {
 
 func (j *exportJob) snapshotLocked(includeItems bool) exportJobStatus {
 	st := exportJobStatus{
-		JobID:        j.id,
-		Status:       j.status,
-		Total:        j.total,
-		Completed:    j.completed,
-		Failed:       j.failed,
-		BytesWritten: j.bytesWritten,
-		CreatedAt:    j.createdAt.UTC().Format(time.RFC3339Nano),
-		ExportDir:    j.exportDir,
-		Error:        j.errMsg,
+		JobID:             j.id,
+		Status:            j.status,
+		Total:             j.total,
+		Completed:         j.completed,
+		Failed:            j.failed,
+		BytesWritten:      j.bytesWritten,
+		MegapixelsWritten: j.megapixelsWritten,
+		CreatedAt:         j.createdAt.UTC().Format(time.RFC3339Nano),
+		ExportDir:         j.exportDir,
+		Error:             j.errMsg,
+	}
+	if j.options.Format != "" || j.options.Quality > 0 || j.options.MaxEdge > 0 || j.options.HDR != "" {
+		optCopy := j.options
+		st.Options = &optCopy
 	}
 	if !j.startedAt.IsZero() {
 		st.StartedAt = j.startedAt.UTC().Format(time.RFC3339Nano)
@@ -139,11 +154,18 @@ func (j *exportJob) snapshotLocked(includeItems bool) exportJobStatus {
 		}
 		elapsed := end.Sub(j.startedAt).Seconds()
 		if elapsed > 0 {
+			ips := float64(j.completed) / elapsed
 			st.Throughput = exportThroughput{
-				BytesPerSec: float64(j.bytesWritten) / elapsed,
-				ItemsPerSec: float64(j.completed) / elapsed,
+				BytesPerSec:      float64(j.bytesWritten) / elapsed,
+				ItemsPerSec:      ips,
+				ImagesPerSec:     ips,
+				MegapixelsPerSec: j.megapixelsWritten / elapsed,
 			}
+		} else if j.hasPersistedTP {
+			st.Throughput = j.persistedTP
 		}
+	} else if j.hasPersistedTP {
+		st.Throughput = j.persistedTP
 	}
 	if !j.finishedAt.IsZero() {
 		st.FinishedAt = j.finishedAt.UTC().Format(time.RFC3339Nano)
@@ -153,6 +175,180 @@ func (j *exportJob) snapshotLocked(includeItems bool) exportJobStatus {
 		copy(st.Items, j.items)
 	}
 	return st
+}
+
+func (j *exportJob) toRecordLocked() index.ExportJobRecord {
+	snap := j.snapshotLocked(true)
+	optJSON := "{}"
+	if snap.Options != nil {
+		if b, err := json.Marshal(snap.Options); err == nil {
+			optJSON = string(b)
+		}
+	}
+	items := make([]index.ExportItemRecord, len(snap.Items))
+	for i, it := range snap.Items {
+		aid := it.AssetID
+		if aid == "" {
+			aid = it.ID
+		}
+		items[i] = index.ExportItemRecord{
+			JobID:      snap.JobID,
+			Index:      it.Index,
+			AssetID:    aid,
+			VariantID:  it.VariantID,
+			Status:     it.Status,
+			OutputName: it.OutputName,
+			Bytes:      it.Bytes,
+			Megapixels: it.Megapixels,
+			Error:      it.Error,
+			CreatedAt:  snap.CreatedAt,
+		}
+	}
+	return index.ExportJobRecord{
+		JobID:             snap.JobID,
+		Status:            snap.Status,
+		Total:             snap.Total,
+		Completed:         snap.Completed,
+		Failed:            snap.Failed,
+		BytesWritten:      snap.BytesWritten,
+		MegapixelsWritten: snap.MegapixelsWritten,
+		BytesPerSec:       snap.Throughput.BytesPerSec,
+		ImagesPerSec:      snap.Throughput.ImagesPerSec,
+		MegapixelsPerSec:  snap.Throughput.MegapixelsPerSec,
+		OptionsJSON:       optJSON,
+		ExportDir:         snap.ExportDir,
+		Error:             snap.Error,
+		CreatedAt:         snap.CreatedAt,
+		StartedAt:         snap.StartedAt,
+		FinishedAt:        snap.FinishedAt,
+		Items:             items,
+	}
+}
+
+func parseTimeRFC3339(s string) time.Time {
+	if s == "" {
+		return time.Time{}
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t
+	}
+	return time.Time{}
+}
+
+func exportJobFromRecord(rec index.ExportJobRecord) *exportJob {
+	var opts exportManifestOptions
+	if rec.OptionsJSON != "" && rec.OptionsJSON != "{}" {
+		_ = json.Unmarshal([]byte(rec.OptionsJSON), &opts)
+	}
+	items := make([]exportItemStatus, len(rec.Items))
+	for i, it := range rec.Items {
+		items[i] = exportItemStatus{
+			Index:      it.Index,
+			ID:         it.AssetID,
+			AssetID:    it.AssetID,
+			VariantID:  it.VariantID,
+			Status:     it.Status,
+			OutputName: it.OutputName,
+			Bytes:      it.Bytes,
+			Megapixels: it.Megapixels,
+			Error:      it.Error,
+		}
+	}
+	return &exportJob{
+		id:                rec.JobID,
+		status:            rec.Status,
+		total:             rec.Total,
+		completed:         rec.Completed,
+		failed:            rec.Failed,
+		bytesWritten:      rec.BytesWritten,
+		megapixelsWritten: rec.MegapixelsWritten,
+		options:           opts,
+		persistedTP: exportThroughput{
+			BytesPerSec:      rec.BytesPerSec,
+			ItemsPerSec:      rec.ImagesPerSec,
+			ImagesPerSec:     rec.ImagesPerSec,
+			MegapixelsPerSec: rec.MegapixelsPerSec,
+		},
+		hasPersistedTP: rec.BytesPerSec > 0 || rec.ImagesPerSec > 0 || rec.MegapixelsPerSec > 0,
+		createdAt:      parseTimeRFC3339(rec.CreatedAt),
+		startedAt:      parseTimeRFC3339(rec.StartedAt),
+		finishedAt:     parseTimeRFC3339(rec.FinishedAt),
+		exportDir:      rec.ExportDir,
+		errMsg:         rec.Error,
+		items:          items,
+		subs:           map[chan exportEvent]struct{}{},
+	}
+}
+
+func itemMegapixels(w, h, maxEdge int) float64 {
+	if w <= 0 || h <= 0 {
+		return 0
+	}
+	fw, fh := float64(w), float64(h)
+	if maxEdge > 0 {
+		longEdge := max(fw, fh)
+		if longEdge > float64(maxEdge) {
+			scale := float64(maxEdge) / longEdge
+			fw *= scale
+			fh *= scale
+		}
+	}
+	return (fw * fh) / 1e6
+}
+
+func (s *Server) persistExportJob(job *exportJob) {
+	if s.idx == nil || job == nil {
+		return
+	}
+	job.mu.Lock()
+	rec := job.toRecordLocked()
+	job.mu.Unlock()
+	_ = s.idx.SaveExportJob(context.Background(), rec)
+}
+
+func (s *Server) hydrateExportJobs() {
+	if s.idx == nil || s.exports == nil {
+		return
+	}
+	recs, err := s.idx.ListExportJobs(context.Background(), "", maxExportJobsKept)
+	if err != nil || len(recs) == 0 {
+		return
+	}
+	// ListExportJobs returns newest-first; add oldest-first so m.order preserves chronological order.
+	for i := len(recs) - 1; i >= 0; i-- {
+		job := exportJobFromRecord(recs[i])
+		if !job.terminal() {
+			job.status = exportStatusFailed
+			job.errMsg = "server restarted while export was running"
+			job.finishedAt = time.Now()
+			for idx := range job.items {
+				if job.items[idx].Status != exportItemDone && job.items[idx].Status != exportItemFailed {
+					job.items[idx].Status = exportItemFailed
+					job.items[idx].Error = job.errMsg
+					job.failed++
+				}
+			}
+			_ = s.idx.SaveExportJob(context.Background(), job.toRecordLocked())
+		}
+		s.exports.addJob(job)
+	}
+}
+
+func (s *Server) getOrLoadExportJob(ctx context.Context, jobID string) *exportJob {
+	if job := s.exports.getJob(jobID); job != nil {
+		return job
+	}
+	if s.idx == nil {
+		return nil
+	}
+	rec, err := s.idx.GetExportJob(ctx, jobID)
+	if err != nil || rec == nil {
+		return nil
+	}
+	return exportJobFromRecord(*rec)
 }
 
 func (j *exportJob) broadcastLocked(eventName string, includeItems bool) {
@@ -562,8 +758,7 @@ func (s *Server) runExportJob(job *exportJob, cmdArgv []string) {
 
 	job.mu.Lock()
 	if job.cancelled {
-		job.status = exportStatusCancelled
-		job.finishedAt = time.Now()
+		now := time.Now()
 		for i := range job.items {
 			if job.items[i].Status == exportItemQueued || job.items[i].Status == exportItemRunning {
 				job.items[i].Status = exportItemFailed
@@ -571,10 +766,18 @@ func (s *Server) runExportJob(job *exportJob, cmdArgv []string) {
 				job.failed++
 			}
 		}
-		job.broadcastLocked("done", true)
+		rec := job.toRecordWithTerminalLocked(exportStatusCancelled, "", now)
 		job.mu.Unlock()
+		if s.idx != nil {
+			_ = s.idx.SaveExportJob(context.Background(), rec)
+		}
 		s.cleanupExportJobMeta(job)
 		s.recordExportEvent(job.id, exportStatusCancelled)
+		job.mu.Lock()
+		job.status = exportStatusCancelled
+		job.finishedAt = now
+		job.broadcastLocked("done", true)
+		job.mu.Unlock()
 		return
 	}
 	job.status = exportStatusRunning
@@ -588,17 +791,41 @@ func (s *Server) runExportJob(job *exportJob, cmdArgv []string) {
 	c.Stderr = stderrTail
 	stdoutPipe, err := c.StdoutPipe()
 	if err != nil {
-		job.finishErrorLocked("pipe runner stdout: " + err.Error())
+		msg := "pipe runner stdout: " + err.Error()
+		now := time.Now()
+		job.markRemainingFailedLocked(msg)
+		rec := job.toRecordWithTerminalLocked(exportStatusFailed, msg, now)
 		job.mu.Unlock()
+		if s.idx != nil {
+			_ = s.idx.SaveExportJob(context.Background(), rec)
+		}
 		s.cleanupExportJobMeta(job)
 		s.recordExportEvent(job.id, exportStatusFailed)
+		job.mu.Lock()
+		job.status = exportStatusFailed
+		job.errMsg = msg
+		job.finishedAt = now
+		job.broadcastLocked("done", true)
+		job.mu.Unlock()
 		return
 	}
 	if err := c.Start(); err != nil {
-		job.finishErrorLocked("start export runner: " + err.Error())
+		msg := "start export runner: " + err.Error()
+		now := time.Now()
+		job.markRemainingFailedLocked(msg)
+		rec := job.toRecordWithTerminalLocked(exportStatusFailed, msg, now)
 		job.mu.Unlock()
+		if s.idx != nil {
+			_ = s.idx.SaveExportJob(context.Background(), rec)
+		}
 		s.cleanupExportJobMeta(job)
 		s.recordExportEvent(job.id, exportStatusFailed)
+		job.mu.Lock()
+		job.status = exportStatusFailed
+		job.errMsg = msg
+		job.finishedAt = now
+		job.broadcastLocked("done", true)
+		job.mu.Unlock()
 		return
 	}
 	job.cmd = c
@@ -627,6 +854,7 @@ func (s *Server) runExportJob(job *exportJob, cmdArgv []string) {
 			}
 			i := *ev.Index
 			job.mu.Lock()
+			changed := false
 			if i >= 0 && i < len(job.items) && job.items[i].Status != exportItemDone && job.items[i].Status != exportItemFailed {
 				outPath := filepath.Join(job.exportDir, job.items[i].OutputName)
 				info, statErr := os.Stat(outPath)
@@ -639,16 +867,22 @@ func (s *Server) runExportJob(job *exportJob, cmdArgv []string) {
 					job.items[i].Bytes = info.Size()
 					job.completed++
 					job.bytesWritten += info.Size()
+					job.megapixelsWritten += job.items[i].Megapixels
 				}
 				job.broadcastLocked("progress", false)
+				changed = true
 			}
 			job.mu.Unlock()
+			if changed {
+				s.persistExportJob(job)
+			}
 		case "item_failed":
 			if ev.Index == nil {
 				continue
 			}
 			i := *ev.Index
 			job.mu.Lock()
+			changed := false
 			if i >= 0 && i < len(job.items) && job.items[i].Status != exportItemDone && job.items[i].Status != exportItemFailed {
 				job.items[i].Status = exportItemFailed
 				msg := strings.TrimSpace(ev.Error)
@@ -658,8 +892,12 @@ func (s *Server) runExportJob(job *exportJob, cmdArgv []string) {
 				job.items[i].Error = msg
 				job.failed++
 				job.broadcastLocked("progress", false)
+				changed = true
 			}
 			job.mu.Unlock()
+			if changed {
+				s.persistExportJob(job)
+			}
 		case "progress":
 			job.mu.Lock()
 			job.broadcastLocked("progress", false)
@@ -672,7 +910,7 @@ func (s *Server) runExportJob(job *exportJob, cmdArgv []string) {
 
 	job.mu.Lock()
 	job.cmd = nil
-	job.finishedAt = time.Now()
+	now := time.Now()
 	fallbackErr := "runner exited without completing item"
 	if waitErr != nil {
 		fallbackErr = "export runner failed: " + waitErr.Error()
@@ -683,41 +921,45 @@ func (s *Server) runExportJob(job *exportJob, cmdArgv []string) {
 	if job.cancelled {
 		fallbackErr = "cancelled"
 	}
-	for i := range job.items {
-		if job.items[i].Status != exportItemDone && job.items[i].Status != exportItemFailed {
-			job.items[i].Status = exportItemFailed
-			job.items[i].Error = fallbackErr
-			job.failed++
-		}
-	}
+	job.markRemainingFailedLocked(fallbackErr)
+	var finalStatus, finalErr string
 	switch {
 	case job.cancelled:
-		job.status = exportStatusCancelled
+		finalStatus = exportStatusCancelled
 	case waitErr != nil:
-		job.status = exportStatusFailed
-		job.errMsg = fallbackErr
+		finalStatus = exportStatusFailed
+		finalErr = fallbackErr
 	case job.completed == 0 && job.failed > 0:
-		job.status = exportStatusFailed
+		finalStatus = exportStatusFailed
 		if stderrMsg != "" {
-			job.errMsg = stderrMsg
+			finalErr = stderrMsg
 		} else {
-			job.errMsg = "all export items failed"
+			finalErr = "all export items failed"
 		}
 	default:
-		job.status = exportStatusCompleted
+		finalStatus = exportStatusCompleted
 	}
-	finalStatus := job.status
-	job.broadcastLocked("done", true)
+	rec := job.toRecordWithTerminalLocked(finalStatus, finalErr, now)
 	job.mu.Unlock()
 
+	// Persist durable SQLite history and emit the /changes feed event BEFORE
+	// flipping job.status to terminal and broadcasting SSE "done", so any client
+	// observing completion immediately sees durable history and the change event.
+	if s.idx != nil {
+		_ = s.idx.SaveExportJob(context.Background(), rec)
+	}
 	s.cleanupExportJobMeta(job)
 	s.recordExportEvent(job.id, finalStatus)
+
+	job.mu.Lock()
+	job.status = finalStatus
+	job.errMsg = finalErr
+	job.finishedAt = now
+	job.broadcastLocked("done", true)
+	job.mu.Unlock()
 }
 
-func (j *exportJob) finishErrorLocked(msg string) {
-	j.status = exportStatusFailed
-	j.errMsg = msg
-	j.finishedAt = time.Now()
+func (j *exportJob) markRemainingFailedLocked(msg string) {
 	for i := range j.items {
 		if j.items[i].Status != exportItemDone && j.items[i].Status != exportItemFailed {
 			j.items[i].Status = exportItemFailed
@@ -725,7 +967,14 @@ func (j *exportJob) finishErrorLocked(msg string) {
 			j.failed++
 		}
 	}
-	j.broadcastLocked("done", true)
+}
+
+func (j *exportJob) toRecordWithTerminalLocked(status, errMsg string, finishedAt time.Time) index.ExportJobRecord {
+	prevStatus, prevErr, prevFin := j.status, j.errMsg, j.finishedAt
+	j.status, j.errMsg, j.finishedAt = status, errMsg, finishedAt
+	rec := j.toRecordLocked()
+	j.status, j.errMsg, j.finishedAt = prevStatus, prevErr, prevFin
+	return rec
 }
 
 func (s *Server) cleanupExportJobMeta(job *exportJob) {
@@ -935,23 +1184,26 @@ func (s *Server) handleCreateExportBatch(w http.ResponseWriter, r *http.Request)
 		itemStatuses = append(itemStatuses, exportItemStatus{
 			Index:      i,
 			ID:         ri.asset.ID,
+			AssetID:    ri.asset.ID,
 			VariantID:  ri.variantID,
 			Status:     exportItemQueued,
 			OutputName: outName,
+			Megapixels: itemMegapixels(ri.asset.Width, ri.asset.Height, req.Options.MaxEdge),
 		})
 	}
 
+	manifestOpts := exportManifestOptions{
+		Format:  format,
+		Quality: req.Options.Quality,
+		MaxEdge: req.Options.MaxEdge,
+		HDR:     hdrMode,
+	}
 	manifest := exportManifest{
 		Version:   1,
 		JobID:     jobID,
 		ExportDir: jobDir,
 		Assets:    manifestAssets,
-		Options: exportManifestOptions{
-			Format:  format,
-			Quality: req.Options.Quality,
-			MaxEdge: req.Options.MaxEdge,
-			HDR:     hdrMode,
-		},
+		Options:   manifestOpts,
 	}
 	manifestRaw, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
@@ -970,6 +1222,7 @@ func (s *Server) handleCreateExportBatch(w http.ResponseWriter, r *http.Request)
 		id:           jobID,
 		status:       exportStatusQueued,
 		total:        len(itemStatuses),
+		options:      manifestOpts,
 		createdAt:    time.Now(),
 		exportDir:    jobDir,
 		manifestPath: manifestPath,
@@ -978,6 +1231,7 @@ func (s *Server) handleCreateExportBatch(w http.ResponseWriter, r *http.Request)
 		subs:         map[chan exportEvent]struct{}{},
 	}
 	s.exports.addJob(job)
+	s.persistExportJob(job)
 	go s.runExportJob(job, append([]string(nil), cmd...))
 
 	writeJSON(w, http.StatusAccepted, map[string]any{
@@ -987,12 +1241,33 @@ func (s *Server) handleCreateExportBatch(w http.ResponseWriter, r *http.Request)
 	})
 }
 
-func (s *Server) handleListExports(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"jobs": s.exports.listJobs()})
+func (s *Server) handleListExports(w http.ResponseWriter, r *http.Request) {
+	assetID := strings.TrimSpace(r.URL.Query().Get("assetId"))
+	if assetID == "" {
+		writeJSON(w, http.StatusOK, map[string]any{"jobs": s.exports.listJobs()})
+		return
+	}
+	recs, err := s.idx.ListExportJobs(r.Context(), assetID, maxExportJobsKept)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	out := make([]exportJobStatus, 0, len(recs))
+	for _, rec := range recs {
+		if live := s.exports.getJob(rec.JobID); live != nil {
+			live.mu.Lock()
+			out = append(out, live.snapshotLocked(true))
+			live.mu.Unlock()
+			continue
+		}
+		restored := exportJobFromRecord(rec)
+		out = append(out, restored.snapshotLocked(true))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"jobs": out})
 }
 
 func (s *Server) handleGetExport(w http.ResponseWriter, r *http.Request) {
-	job := s.exports.getJob(r.PathValue("jobId"))
+	job := s.getOrLoadExportJob(r.Context(), r.PathValue("jobId"))
 	if job == nil {
 		writeError(w, http.StatusNotFound, "export job not found")
 		return
@@ -1004,7 +1279,7 @@ func (s *Server) handleGetExport(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteExport(w http.ResponseWriter, r *http.Request) {
-	job := s.exports.getJob(r.PathValue("jobId"))
+	job := s.getOrLoadExportJob(r.Context(), r.PathValue("jobId"))
 	if job == nil {
 		writeError(w, http.StatusNotFound, "export job not found")
 		return
@@ -1020,7 +1295,7 @@ func (s *Server) handleDeleteExport(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleExportEvents(w http.ResponseWriter, r *http.Request) {
-	job := s.exports.getJob(r.PathValue("jobId"))
+	job := s.getOrLoadExportJob(r.Context(), r.PathValue("jobId"))
 	if job == nil {
 		writeError(w, http.StatusNotFound, "export job not found")
 		return
@@ -1074,7 +1349,7 @@ func (s *Server) handleExportEvents(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetExportItemFile(w http.ResponseWriter, r *http.Request) {
-	job := s.exports.getJob(r.PathValue("jobId"))
+	job := s.getOrLoadExportJob(r.Context(), r.PathValue("jobId"))
 	if job == nil {
 		writeError(w, http.StatusNotFound, "export job not found")
 		return
@@ -1130,7 +1405,7 @@ func (s *Server) handleGetExportItemFile(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleGetExportArchive(w http.ResponseWriter, r *http.Request) {
-	job := s.exports.getJob(r.PathValue("jobId"))
+	job := s.getOrLoadExportJob(r.Context(), r.PathValue("jobId"))
 	if job == nil {
 		writeError(w, http.StatusNotFound, "export job not found")
 		return

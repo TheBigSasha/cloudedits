@@ -27,10 +27,10 @@ func TestIsExcludedDarwinVolume(t *testing.T) {
 
 	allowed := []string{
 		"Macintosh HD",
-		"Crucial X8",
-		"Crucial X8 4TB",
+		"Photo SSD",
+		"External 4TB",
 		"Photos Backup",
-		"Share-3",
+		"NAS-Photos",
 		"apple-photos",
 	}
 	for _, name := range allowed {
@@ -44,7 +44,7 @@ func TestDarwinVolumesFromDirFiltersSystemSnapshots(t *testing.T) {
 	dir := t.TempDir()
 	for _, sub := range []string{
 		"Macintosh HD",
-		"Crucial X8",
+		"Photo SSD",
 		"com.apple.TimeMachine.localsnapshots",
 		"com.apple.os.update-test",
 		".hidden-vol",
@@ -59,8 +59,8 @@ func TestDarwinVolumesFromDirFiltersSystemSnapshots(t *testing.T) {
 
 	got := darwinVolumesFromDir(dir)
 	want := []BrowseEntry{
-		{Name: "Crucial X8", Path: filepath.Join(dir, "Crucial X8")},
 		{Name: "Macintosh HD", Path: filepath.Join(dir, "Macintosh HD")},
+		{Name: "Photo SSD", Path: filepath.Join(dir, "Photo SSD")},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("darwinVolumesFromDir = %+v, want %+v", got, want)

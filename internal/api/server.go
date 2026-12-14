@@ -155,6 +155,7 @@ func New(opts Options) (*Server, error) {
 		ingest:  newIngestState(),
 		exports: newExportManager(),
 	}
+	s.hydrateExportJobs()
 
 	routes := s.coreRoutes()
 	routes = append(routes, s.extraRoutes()...)
