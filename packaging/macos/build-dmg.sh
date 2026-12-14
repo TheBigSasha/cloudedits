@@ -11,6 +11,8 @@ VERSION="${VERSION:-dev}"
 OUT_DIR="${OUT_DIR:-$ROOT_DIR/dist}"
 SMOKE_TEST=0
 SIGN_IDENTITY="${MACOS_SIGN_IDENTITY:-}"
+SIGN_KEYCHAIN="${MACOS_SIGN_KEYCHAIN:-}"
+CODESIGN_TIMESTAMP="${MACOS_CODESIGN_TIMESTAMP:-default}"
 AUTO_SIGN=0
 REQUIRE_SIGNED=0
 NOTARIZE_PROFILE="${APPLE_NOTARY_PROFILE:-}"
@@ -32,6 +34,14 @@ while [[ $# -gt 0 ]]; do
     --sign-identity)
       SIGN_IDENTITY="$2"
       shift 2
+      ;;
+    --keychain)
+      SIGN_KEYCHAIN="$2"
+      shift 2
+      ;;
+    --no-timestamp)
+      CODESIGN_TIMESTAMP="none"
+      shift
       ;;
     --auto-sign)
       AUTO_SIGN=1
@@ -83,9 +93,28 @@ fi
 
 WORK="$(mktemp -d)"
 MOUNT_POINT=""
+ATTACHED_DEV=""
+detach_devices_for_image() {
+  local img="$1"
+  local devs
+  devs="$(hdiutil info | awk -v img="$img" '
+    $0 ~ /^image-path[[:space:]]*:/ { match_img = (index($0, img) > 0) }
+    match_img && /^\/dev\/disk[0-9]+[[:space:]]/ { print $1; match_img = 0 }
+  ' || true)"
+  if [[ -n "$devs" ]]; then
+    while IFS= read -r dev; do
+      [[ -n "$dev" ]] && hdiutil detach "$dev" -force >/dev/null 2>&1 || true
+    done <<< "$devs"
+  fi
+}
 cleanup() {
-  if [[ -n "$MOUNT_POINT" && -d "$MOUNT_POINT" ]]; then
+  if [[ -n "$ATTACHED_DEV" ]]; then
+    hdiutil detach "$ATTACHED_DEV" -force >/dev/null 2>&1 || true
+  elif [[ -n "$MOUNT_POINT" && -d "$MOUNT_POINT" ]]; then
     hdiutil detach "$MOUNT_POINT" -force >/dev/null 2>&1 || true
+  fi
+  if [[ -n "${OUT_DMG:-}" ]]; then
+    detach_devices_for_image "$OUT_DMG"
   fi
   rm -rf "$WORK"
 }
@@ -150,9 +179,22 @@ sed \
 
 if [[ -n "$SIGN_IDENTITY" ]]; then
   echo "==> Signing cloudedits.app inside-out with Hardened Runtime (${SIGN_IDENTITY})"
-  codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP/Contents/MacOS/cloudedits"
-  codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP/Contents/MacOS/cloudedits-launcher"
-  codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP"
+  SIGN_ARGS=(--force --options runtime --sign "$SIGN_IDENTITY")
+  DMG_SIGN_ARGS=(--force --sign "$SIGN_IDENTITY")
+  if [[ "$CODESIGN_TIMESTAMP" == "none" ]]; then
+    SIGN_ARGS+=(--timestamp=none)
+    DMG_SIGN_ARGS+=(--timestamp=none)
+  else
+    SIGN_ARGS+=(--timestamp)
+    DMG_SIGN_ARGS+=(--timestamp)
+  fi
+  if [[ -n "$SIGN_KEYCHAIN" ]]; then
+    SIGN_ARGS+=(--keychain "$SIGN_KEYCHAIN")
+    DMG_SIGN_ARGS+=(--keychain "$SIGN_KEYCHAIN")
+  fi
+  codesign "${SIGN_ARGS[@]}" "$APP/Contents/MacOS/cloudedits"
+  codesign "${SIGN_ARGS[@]}" "$APP/Contents/MacOS/cloudedits-launcher"
+  codesign "${SIGN_ARGS[@]}" "$APP"
   codesign --verify --deep --strict --verbose=2 "$APP"
 elif command -v codesign >/dev/null 2>&1; then
   echo "==> Ad-hoc signing cloudedits.app inside-out (unsigned local/dev build)"
@@ -187,7 +229,7 @@ hdiutil create \
 
 if [[ -n "$SIGN_IDENTITY" ]]; then
   echo "==> Signing DMG with ${SIGN_IDENTITY}"
-  codesign --force --timestamp --sign "$SIGN_IDENTITY" "$OUT_DMG"
+  codesign "${DMG_SIGN_ARGS[@]}" "$OUT_DMG"
   codesign --verify --verbose=2 "$OUT_DMG"
 
   if [[ -n "$NOTARIZE_PROFILE" ]]; then
@@ -213,7 +255,22 @@ if [[ "$SMOKE_TEST" -eq 1 ]]; then
   echo "==> Smoke-testing $OUT_DMG"
   MOUNT_POINT="$WORK/mnt"
   mkdir -p "$MOUNT_POINT"
-  hdiutil attach -nobrowse -readonly -mountpoint "$MOUNT_POINT" "$OUT_DMG" >/dev/null
+  ATTACH_OK=0
+  for attempt in 1 2 3 4 5; do
+    detach_devices_for_image "$OUT_DMG"
+    if [[ "$attempt" -gt 1 ]]; then
+      sleep "$attempt"
+    fi
+    if hdiutil attach -nobrowse -readonly -noverify -noautoopen -mountpoint "$MOUNT_POINT" "$OUT_DMG" >"$WORK/hdiutil.out" 2>"$WORK/hdiutil.err"; then
+      ATTACHED_DEV="$(awk '/^\/dev\/disk[0-9]+[[:space:]]/{print $1; exit}' "$WORK/hdiutil.out" || true)"
+      ATTACH_OK=1
+      break
+    fi
+  done
+  if [[ "$ATTACH_OK" -ne 1 ]]; then
+    cat "$WORK/hdiutil.err" >&2
+    exit 1
+  fi
 
   APP_MOUNTED="$MOUNT_POINT/cloudedits.app"
   APP_BIN="$APP_MOUNTED/Contents/MacOS/cloudedits"
@@ -249,7 +306,12 @@ if [[ "$SMOKE_TEST" -eq 1 ]]; then
     exit 1
   fi
 
-  hdiutil detach "$MOUNT_POINT" >/dev/null
+  DETACH_TARGET="${ATTACHED_DEV:-$MOUNT_POINT}"
+  if ! hdiutil detach "$DETACH_TARGET" >/dev/null 2>&1; then
+    sleep 1
+    hdiutil detach "$DETACH_TARGET" -force >/dev/null
+  fi
+  ATTACHED_DEV=""
   MOUNT_POINT=""
   echo "OK: macOS DMG smoke test passed."
 fi

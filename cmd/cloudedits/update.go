@@ -4,6 +4,8 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -20,19 +22,57 @@ var (
 	autoUpdateFactory      = newUpdater
 )
 
+// serviceUnitMatchesTarget reports whether an installed service unit actually
+// belongs to this dataDir and executable, so updating an isolated or secondary
+// installation never hijacks or overwrites a different installed service.
+func serviceUnitMatchesTarget(unitPath, dataDir, exePath string) bool {
+	if strings.TrimSpace(unitPath) == "" {
+		// Task Scheduler has no local unit file path; only restart for default dataDir.
+		return config.SameFolderPath(dataDir, config.DefaultDataDir())
+	}
+	raw, err := os.ReadFile(unitPath)
+	if err != nil {
+		return false
+	}
+	content := string(raw)
+	absData, err := filepath.Abs(dataDir)
+	if err != nil {
+		return false
+	}
+	if !strings.Contains(content, absData) {
+		return false
+	}
+	if strings.TrimSpace(exePath) != "" {
+		absExe, err := filepath.Abs(exePath)
+		if err == nil && !strings.Contains(content, absExe) {
+			return false
+		}
+	}
+	return true
+}
+
 func newUpdater(dataDir, serviceName string) *updater.Updater {
-	return &updater.Updater{
+	u := &updater.Updater{
+		APIBaseURL:     strings.TrimSpace(os.Getenv("CLOUDEDITS_UPDATE_API_URL")),
 		CurrentVersion: version,
 		DataDir:        dataDir,
-		ServiceRestart: func(ctx context.Context) error {
-			st, err := serviceStatus(ctx, serviceName)
-			if err != nil || !st.Installed {
-				return nil //nolint:nilerr // no installed service manager or service; nothing to restart
-			}
-			_, _, err = installService(ctx, serviceName, dataDir)
-			return err
-		},
 	}
+	checkCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	st, err := serviceStatus(checkCtx, serviceName)
+	cancel()
+	if err == nil && st.Installed {
+		exe, _ := os.Executable()
+		if resolved, rerr := filepath.EvalSymlinks(exe); rerr == nil {
+			exe = resolved
+		}
+		if serviceUnitMatchesTarget(st.UnitPath, dataDir, exe) {
+			u.ServiceRestart = func(ctx context.Context) error {
+				_, _, err := installService(ctx, serviceName, dataDir)
+				return err
+			}
+		}
+	}
+	return u
 }
 
 func cmdUpdate(args []string) int {
@@ -42,12 +82,16 @@ func cmdUpdate(args []string) int {
 	force := fs.Bool("force", false, "bypass dev/env/container guards and reinstall even if versions match")
 	dataDir := fs.String("data-dir", config.DefaultDataDir(), "data directory (preserved across updates; config.json backed up beforehand)")
 	serviceName := fs.String("service-name", "", "per-user service name to restart if installed (default: platform default)")
+	noRestart := fs.Bool("no-restart", false, "do not restart any installed per-user service after applying the update")
 	jsonOut := fs.Bool("json", false, "emit machine-readable JSON")
 	if err := fs.Parse(args); err != nil {
 		return exitUsage
 	}
 
 	u := autoUpdateFactory(*dataDir, *serviceName)
+	if *noRestart {
+		u.ServiceRestart = nil
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 

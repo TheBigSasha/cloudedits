@@ -569,20 +569,49 @@ func (u *Updater) applyMacOSApp(ctx context.Context, dmgPath, currentApp, expect
 	if err := os.MkdirAll(mountPoint, 0o700); err != nil {
 		return err
 	}
+	var attachedDev string
 	mountFn := u.MountDMG
 	if mountFn == nil {
 		mountFn = func(c context.Context, dmg, mnt string) error {
-			out, err := exec.CommandContext(c, "hdiutil", "attach", "-nobrowse", "-readonly", "-mountpoint", mnt, dmg).CombinedOutput()
-			if err != nil {
-				return fmt.Errorf("hdiutil attach failed: %w (%s)", err, strings.TrimSpace(string(out)))
+			var lastOut []byte
+			var lastErr error
+			for attempt := 1; attempt <= 5; attempt++ {
+				detachDevicesForImage(dmg)
+				out, err := exec.CommandContext(c, "hdiutil", "attach", "-nobrowse", "-readonly", "-noverify", "-noautoopen", "-mountpoint", mnt, dmg).CombinedOutput()
+				if err == nil {
+					for _, line := range strings.Split(string(out), "\n") {
+						fields := strings.Fields(line)
+						if len(fields) > 0 && strings.HasPrefix(fields[0], "/dev/disk") {
+							attachedDev = fields[0]
+							break
+						}
+					}
+					return nil
+				}
+				lastOut, lastErr = out, err
+				detachDevicesForImage(dmg)
+				if !strings.Contains(string(out), "Resource temporarily unavailable") || attempt == 5 {
+					break
+				}
+				select {
+				case <-c.Done():
+					return c.Err()
+				case <-time.After(time.Duration(attempt) * time.Second):
+				}
 			}
-			return nil
+			return fmt.Errorf("hdiutil attach failed: %w (%s)", lastErr, strings.TrimSpace(string(lastOut)))
 		}
 	}
 	unmountFn := u.UnmountDMG
 	if unmountFn == nil {
 		unmountFn = func(_ context.Context, mnt string) error {
-			return exec.Command("hdiutil", "detach", mnt, "-force").Run()
+			target := mnt
+			if attachedDev != "" {
+				target = attachedDev
+			}
+			err := exec.Command("hdiutil", "detach", target, "-force").Run()
+			detachDevicesForImage(dmgPath)
+			return err
 		}
 	}
 	if err := mountFn(ctx, dmgPath, mountPoint); err != nil {
@@ -805,4 +834,28 @@ func randomHex(n int) string {
 	b := make([]byte, n)
 	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
+}
+
+func detachDevicesForImage(dmgPath string) {
+	if strings.TrimSpace(dmgPath) == "" {
+		return
+	}
+	out, err := exec.Command("hdiutil", "info").Output()
+	if err != nil {
+		return
+	}
+	matched := false
+	for _, line := range strings.Split(string(out), "\n") {
+		if strings.HasPrefix(line, "image-path") {
+			matched = strings.Contains(line, dmgPath)
+			continue
+		}
+		if matched {
+			fields := strings.Fields(line)
+			if len(fields) > 0 && strings.HasPrefix(fields[0], "/dev/disk") {
+				_ = exec.Command("hdiutil", "detach", fields[0], "-force").Run()
+				matched = false
+			}
+		}
+	}
 }

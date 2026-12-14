@@ -112,3 +112,27 @@ func TestAutoUpdateLoopRespectsConfigAndUpdatesStatusAndCaps(t *testing.T) {
 		t.Fatalf("unexpected caps.autoUpdate: %+v", capsDoc.Caps.AutoUpdate)
 	}
 }
+
+func TestServiceUnitMatchesTargetPreventsCrossDataDirHijack(t *testing.T) {
+	dir := t.TempDir()
+	primaryData := filepath.Join(dir, "primary-data")
+	otherData := filepath.Join(dir, "other-data")
+	primaryExe := "/Applications/cloudedits.app/Contents/MacOS/cloudedits"
+	otherExe := "/tmp/other/cloudedits.app/Contents/MacOS/cloudedits"
+
+	plist := filepath.Join(dir, "toys.hdr.cloudedits.plist")
+	content := "<plist><array><string>" + primaryExe + "</string><string>--data-dir</string><string>" + primaryData + "</string></array></plist>"
+	if err := os.WriteFile(plist, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if !serviceUnitMatchesTarget(plist, primaryData, primaryExe) {
+		t.Fatal("expected exact matching dataDir + executable to match")
+	}
+	if serviceUnitMatchesTarget(plist, otherData, primaryExe) {
+		t.Fatal("different dataDir must NOT match installed service unit")
+	}
+	if serviceUnitMatchesTarget(plist, primaryData, otherExe) {
+		t.Fatal("different executable must NOT match installed service unit")
+	}
+}
