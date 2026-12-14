@@ -754,6 +754,8 @@ components:
           type: integer
         id:
           type: string
+        assetId:
+          type: string
         variantId:
           type: string
         status:
@@ -763,6 +765,8 @@ components:
           type: string
         bytes:
           type: integer
+        megapixels:
+          type: number
         error:
           type: string
     ExportJobStatus:
@@ -782,14 +786,31 @@ components:
           type: integer
         bytesWritten:
           type: integer
+        megapixelsWritten:
+          type: number
         throughput:
           type: object
-          required: [bytesPerSec, itemsPerSec]
+          required: [bytesPerSec, itemsPerSec, imagesPerSec, megapixelsPerSec]
           properties:
             bytesPerSec:
               type: number
             itemsPerSec:
               type: number
+            imagesPerSec:
+              type: number
+            megapixelsPerSec:
+              type: number
+        options:
+          type: object
+          properties:
+            format:
+              type: string
+            quality:
+              type: integer
+            maxEdge:
+              type: integer
+            hdr:
+              type: string
         createdAt:
           type: string
           format: date-time
@@ -1635,9 +1656,15 @@ paths:
           description: Server-side export runner is unconfigured or probe failed
   /exports:
     get:
-      summary: List server-side batch export jobs
+      summary: List server-side batch export jobs (optionally filtered to one asset)
       security:
         - BearerAuth: []
+      parameters:
+        - name: assetId
+          in: query
+          description: Optional asset ID to filter persisted export history to jobs containing this asset.
+          schema:
+            type: string
       responses:
         "200":
           description: Known export jobs, newest first

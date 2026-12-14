@@ -477,7 +477,7 @@ func (h *sloHarness) probeRoute(t *testing.T, key string, iter int) (time.Durati
 		})
 		headers = map[string]string{"Content-Type": "application/json"}
 	case "GET /exports":
-		method, target = http.MethodGet, "/exports"
+		method, target = http.MethodGet, "/exports?assetId="+h.assetID
 	case "GET /exports/{jobId}":
 		method, target = http.MethodGet, "/exports/"+h.exportJobID
 	case "DELETE /exports/{jobId}":
