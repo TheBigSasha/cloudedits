@@ -203,6 +203,56 @@ func TestProbeEXIFRAFContainer(t *testing.T) {
 	}
 }
 
+func TestParseEXIFPNGWebPAndISOBMFF(t *testing.T) {
+	tiff := buildSyntheticTIFF(binary.LittleEndian, true)
+
+	// PNG with eXIf chunk.
+	var pngBuf bytes.Buffer
+	pngBuf.WriteString("\x89PNG\r\n\x1a\n")
+	var u32 [4]byte
+	binary.BigEndian.PutUint32(u32[:], uint32(len(tiff)))
+	pngBuf.Write(u32[:])
+	pngBuf.WriteString("eXIf")
+	pngBuf.Write(tiff)
+	pngBuf.Write([]byte{0, 0, 0, 0}) // CRC placeholder
+	pngMeta := ParseEXIFBytes(pngBuf.Bytes())
+	if pngMeta.Fields["model"] != "ILCE-1" || pngMeta.Fields["iso"] != 400 {
+		t.Fatalf("PNG EXIF = %+v", pngMeta)
+	}
+
+	// WebP with EXIF chunk.
+	var webpBuf bytes.Buffer
+	webpBuf.WriteString("RIFF")
+	binary.LittleEndian.PutUint32(u32[:], uint32(4+8+len(tiff)))
+	webpBuf.Write(u32[:])
+	webpBuf.WriteString("WEBP")
+	webpBuf.WriteString("EXIF")
+	binary.LittleEndian.PutUint32(u32[:], uint32(len(tiff)))
+	webpBuf.Write(u32[:])
+	webpBuf.Write(tiff)
+	webpMeta := ParseEXIFBytes(webpBuf.Bytes())
+	if webpMeta.Fields["model"] != "ILCE-1" || webpMeta.Fields["lens"] != "FE 50mm F1.2 GM" {
+		t.Fatalf("WebP EXIF = %+v", webpMeta)
+	}
+
+	// ISO BMFF (HEIC/CR3) with embedded Exif\x00\x00.
+	var bmff bytes.Buffer
+	binary.BigEndian.PutUint32(u32[:], 16)
+	bmff.Write(u32[:])
+	bmff.WriteString("ftypheic")
+	bmff.Write([]byte{0, 0, 0, 0})
+	bmff.WriteString("Exif\x00\x00")
+	bmff.Write(tiff)
+	p := filepath.Join(t.TempDir(), "shot.heic")
+	if err := os.WriteFile(p, bmff.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bmffMeta := ProbeEXIF(p)
+	if bmffMeta.Fields["model"] != "ILCE-1" || bmffMeta.CapturedAt != "2025-07-04T12:30:00Z" {
+		t.Fatalf("ISO BMFF ProbeEXIF = %+v", bmffMeta)
+	}
+}
+
 func FuzzParseEXIF(f *testing.F) {
 	f.Add([]byte{})
 	f.Add([]byte{0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x08, 'E', 'x', 'i', 'f', 0, 0})

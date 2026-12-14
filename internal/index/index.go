@@ -62,6 +62,7 @@ type Asset struct {
 	RecipeURL       string         `json:"recipeUrl,omitempty"`
 	EXIF            map[string]any `json:"exif,omitempty"`
 	EXIFJSON        string         `json:"-"`
+	EXIFSummary     *EXIFSummary   `json:"-"`
 	// ThumbnailVersion changes whenever the bytes a thumbnail request returns
 	// change (the source file or the edited preview was replaced). The API
 	// puts it in thumbnailUrl so a cached thumbnail is never shown stale.
@@ -73,25 +74,26 @@ type Asset struct {
 
 // GridAsset is the compact projection returned for fields=grid range queries.
 type GridAsset struct {
-	ID              string   `json:"id"`
-	FolderID        string   `json:"folderId"`
-	Name            string   `json:"name"`
-	Kind            string   `json:"kind"`
-	MIME            string   `json:"mimeType"`
-	SourceRevision  string   `json:"sourceRevision"`
-	Width           int      `json:"width"`
-	Height          int      `json:"height"`
-	HasGainMap      bool     `json:"hasGainMap"`
-	CapturedAt      string   `json:"capturedAt"`
-	Rating          int      `json:"rating"`
-	Flag            *string  `json:"flag"`
-	ColorLabel      *string  `json:"colorLabel"`
-	Keywords        []string `json:"keywords,omitempty"`
-	EditedByHdrToys bool     `json:"editedByHdrToys"`
-	ThumbnailURL    string   `json:"thumbnailUrl,omitempty"`
+	ID              string       `json:"id"`
+	FolderID        string       `json:"folderId"`
+	Name            string       `json:"name"`
+	Kind            string       `json:"kind"`
+	MIME            string       `json:"mimeType"`
+	SourceRevision  string       `json:"sourceRevision"`
+	Width           int          `json:"width"`
+	Height          int          `json:"height"`
+	HasGainMap      bool         `json:"hasGainMap"`
+	CapturedAt      string       `json:"capturedAt"`
+	Rating          int          `json:"rating"`
+	Flag            *string      `json:"flag"`
+	ColorLabel      *string      `json:"colorLabel"`
+	Keywords        []string     `json:"keywords,omitempty"`
+	EditedByHdrToys bool         `json:"editedByHdrToys"`
+	ThumbnailURL    string       `json:"thumbnailUrl,omitempty"`
+	EXIF            *EXIFSummary `json:"exif,omitempty"`
 }
 
-// ToGrid converts an Asset to its compact grid representation (omitting heavy EXIF).
+// ToGrid converts an Asset to its compact grid representation with compact indexed EXIF.
 func (a Asset) ToGrid() GridAsset {
 	return GridAsset{
 		ID:              a.ID,
@@ -110,22 +112,42 @@ func (a Asset) ToGrid() GridAsset {
 		Keywords:        a.Keywords,
 		EditedByHdrToys: a.EditedByHdrToys,
 		ThumbnailURL:    a.ThumbnailURL,
+		EXIF:            a.EXIFSummary,
 	}
 }
 
 // Filter specifies filtering and sorting parameters for asset queries.
 type Filter struct {
-	Query         string
-	Rating        *int
-	RatingGte     *int
-	RatingUnrated bool
-	Flag          string
-	Label         string
-	Keywords      []string
-	Kind          string // comma-separated OR list: raw | image | photo | <extension>
-	Folder        string
-	Sort          string // captured | imported | edited | name | rating, optionally suffixed _asc | _desc
-	Dir           string // asc | desc (overrides a Sort suffix)
+	Query          string
+	Rating         *int
+	RatingGte      *int
+	RatingUnrated  bool
+	Flag           string
+	Label          string
+	Keywords       []string
+	Kind           string // comma-separated OR list: raw | image | photo | <extension>
+	Folder         string
+	Camera         string
+	Lens           string
+	FocalLength    *float64
+	FocalMin       *float64
+	FocalMax       *float64
+	FNumber        *float64
+	FNumberMin     *float64
+	FNumberMax     *float64
+	ISO            *int
+	ISOMin         *int
+	ISOMax         *int
+	ShutterSpeed   string
+	ShutterMin     *float64
+	ShutterMax     *float64
+	CapturedAfter  string
+	CapturedBefore string
+	Sort           string // captured | imported | edited | name | rating | camera | lens | focalLength | aperture | iso | shutterSpeed
+	Dir            string // asc | desc (overrides a Sort suffix)
+	// OmitFullEXIF skips per-row exif_json unmarshaling when only indexed
+	// EXIFSummary columns are needed (fields=grid and thin cursor listings).
+	OmitFullEXIF bool
 }
 
 // OpReceipt reports the durable outcome of one op in POST /ops.
@@ -207,6 +229,11 @@ type Index struct {
 	journalEpoch   string
 	scanObs        ScanObserver
 	foldersChanged chan struct{}
+
+	bgCtx        context.Context
+	bgCancel     context.CancelFunc
+	bgWG         sync.WaitGroup
+	backfillDone chan struct{}
 }
 
 // MakeAssetID constructs the opaque URL-safe asset ID for a (folderID, relPosix) pair.
@@ -297,6 +324,7 @@ func Open(dbPath, customSidecarDir string, folders []config.FolderConfig, sideca
 		sidecars = sidecar.NewStore()
 	}
 
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	idx := &Index{
 		dbPath:         dbPath,
 		db:             db,
@@ -307,14 +335,29 @@ func Open(dbPath, customSidecarDir string, folders []config.FolderConfig, sideca
 		assetMus:       map[string]*sync.Mutex{},
 		folders:        map[string]config.FolderConfig{},
 		foldersChanged: make(chan struct{}, 1),
+		bgCtx:          bgCtx,
+		bgCancel:       bgCancel,
+		backfillDone:   make(chan struct{}),
 	}
 	if err := idx.loadJournalMeta(context.Background()); err != nil {
+		bgCancel()
 		_ = db.Close()
 		return nil, err
 	}
 	if err := idx.SetFolders(context.Background(), folders); err != nil {
+		bgCancel()
 		_ = db.Close()
 		return nil, err
+	}
+	if needBackfill, err := idx.hasPendingEXIFBackfill(context.Background()); err == nil && needBackfill {
+		idx.bgWG.Add(1)
+		go func() {
+			defer idx.bgWG.Done()
+			defer close(idx.backfillDone)
+			_, _ = idx.BackfillEXIF(idx.bgCtx)
+		}()
+	} else {
+		close(idx.backfillDone)
 	}
 	return idx, nil
 }
@@ -397,9 +440,16 @@ func (idx *Index) notifyFoldersChanged() {
 	}
 }
 
-// Close closes the underlying SQLite connection.
+// Close stops any background EXIF backfill and closes the underlying SQLite connection.
 func (idx *Index) Close() error {
-	if idx == nil || idx.db == nil {
+	if idx == nil {
+		return nil
+	}
+	if idx.bgCancel != nil {
+		idx.bgCancel()
+	}
+	idx.bgWG.Wait()
+	if idx.db == nil {
 		return nil
 	}
 	return idx.db.Close()
@@ -564,6 +614,18 @@ CREATE TABLE IF NOT EXISTS assets (
 	color_label TEXT NOT NULL DEFAULT '',
 	edited_by_hdrtoys INTEGER NOT NULL DEFAULT 0,
 	exif_json TEXT NOT NULL DEFAULT '{}',
+	camera_make TEXT NOT NULL DEFAULT '',
+	camera_model TEXT NOT NULL DEFAULT '',
+	camera_label TEXT NOT NULL DEFAULT '',
+	lens_model TEXT NOT NULL DEFAULT '',
+	focal_length_mm REAL,
+	focal_length_35mm INTEGER,
+	f_number REAL,
+	iso INTEGER,
+	exposure_time_sec REAL,
+	shutter_speed TEXT NOT NULL DEFAULT '',
+	exposure_bias REAL,
+	exif_version INTEGER NOT NULL DEFAULT 0,
 	sidecar_mtime_ns INTEGER NOT NULL DEFAULT 0
 );
 
@@ -608,8 +670,10 @@ CREATE INDEX IF NOT EXISTS idx_assets_name ON assets(LOWER(name), id);
 CREATE INDEX IF NOT EXISTS idx_assets_rating_desc ON assets(rating DESC, captured_at DESC, id);
 CREATE INDEX IF NOT EXISTS idx_keywords_kw ON asset_keywords(keyword, asset_id);
 `
-	_, err := db.Exec(ddl)
-	return err
+	if _, err := db.Exec(ddl); err != nil {
+		return err
+	}
+	return migrateEXIFSchema(db)
 }
 
 func buildWhere(f Filter) (clause string, args []any) {
@@ -652,6 +716,78 @@ func buildWhere(f Filter) (clause string, args []any) {
 	if fl := strings.TrimSpace(f.Folder); fl != "" {
 		conds = append(conds, `(a.folder_id = ? OR EXISTS (SELECT 1 FROM folders fo WHERE fo.folder_id = a.folder_id AND fo.label = ?))`)
 		args = append(args, fl, fl)
+	}
+	if cam := strings.TrimSpace(f.Camera); cam != "" {
+		conds = append(conds, `(a.camera_label = ? OR LOWER(a.camera_label) = LOWER(?) OR LOWER(a.camera_model) = LOWER(?))`)
+		args = append(args, cam, cam, cam)
+	}
+	if lens := strings.TrimSpace(f.Lens); lens != "" {
+		conds = append(conds, `(a.lens_model = ? OR LOWER(a.lens_model) = LOWER(?))`)
+		args = append(args, lens, lens)
+	}
+	if f.FocalLength != nil && isFinitePos(*f.FocalLength) {
+		v := *f.FocalLength
+		conds = append(conds, `a.focal_length_mm BETWEEN ? AND ?`)
+		args = append(args, v-0.5, v+0.5)
+	}
+	if f.FocalMin != nil && isFinitePos(*f.FocalMin) {
+		conds = append(conds, `a.focal_length_mm >= ?`)
+		args = append(args, *f.FocalMin)
+	}
+	if f.FocalMax != nil && isFinitePos(*f.FocalMax) {
+		conds = append(conds, `a.focal_length_mm <= ?`)
+		args = append(args, *f.FocalMax)
+	}
+	if f.FNumber != nil && isFinitePos(*f.FNumber) {
+		v := *f.FNumber
+		conds = append(conds, `a.f_number BETWEEN ? AND ?`)
+		args = append(args, v-0.05, v+0.05)
+	}
+	if f.FNumberMin != nil && isFinitePos(*f.FNumberMin) {
+		conds = append(conds, `a.f_number >= ?`)
+		args = append(args, *f.FNumberMin)
+	}
+	if f.FNumberMax != nil && isFinitePos(*f.FNumberMax) {
+		conds = append(conds, `a.f_number <= ?`)
+		args = append(args, *f.FNumberMax)
+	}
+	if f.ISO != nil && *f.ISO > 0 {
+		conds = append(conds, `a.iso = ?`)
+		args = append(args, *f.ISO)
+	}
+	if f.ISOMin != nil && *f.ISOMin > 0 {
+		conds = append(conds, `a.iso >= ?`)
+		args = append(args, *f.ISOMin)
+	}
+	if f.ISOMax != nil && *f.ISOMax > 0 {
+		conds = append(conds, `a.iso <= ?`)
+		args = append(args, *f.ISOMax)
+	}
+	if sh := strings.TrimSpace(f.ShutterSpeed); sh != "" {
+		if sec, ok := ParseShutterSeconds(sh); ok {
+			tol := sec*0.02 + 1e-7
+			conds = append(conds, `a.exposure_time_sec BETWEEN ? AND ?`)
+			args = append(args, sec-tol, sec+tol)
+		} else {
+			conds = append(conds, `LOWER(a.shutter_speed) = LOWER(?)`)
+			args = append(args, sh)
+		}
+	}
+	if f.ShutterMin != nil && isFinitePos(*f.ShutterMin) {
+		conds = append(conds, `a.exposure_time_sec >= ?`)
+		args = append(args, *f.ShutterMin)
+	}
+	if f.ShutterMax != nil && isFinitePos(*f.ShutterMax) {
+		conds = append(conds, `a.exposure_time_sec <= ?`)
+		args = append(args, *f.ShutterMax)
+	}
+	if after := strings.TrimSpace(f.CapturedAfter); after != "" {
+		conds = append(conds, `a.captured_at >= ?`)
+		args = append(args, after)
+	}
+	if before := strings.TrimSpace(f.CapturedBefore); before != "" {
+		conds = append(conds, `a.captured_at <= ?`)
+		args = append(args, before)
 	}
 
 	if len(conds) == 0 {
@@ -758,6 +894,36 @@ func buildOrderBy(f Filter) string {
 		return fmt.Sprintf(" ORDER BY LOWER(a.name) %s, a.id %s", dir, dir)
 	case "rating":
 		return fmt.Sprintf(" ORDER BY a.rating %s, a.captured_at DESC, a.id ASC", dir)
+	case "camera":
+		if dir == "ASC" {
+			return " ORDER BY (a.camera_label = '') ASC, LOWER(a.camera_label) ASC, a.id ASC"
+		}
+		return " ORDER BY LOWER(a.camera_label) DESC, a.id ASC"
+	case "lens":
+		if dir == "ASC" {
+			return " ORDER BY (a.lens_model = '') ASC, LOWER(a.lens_model) ASC, a.id ASC"
+		}
+		return " ORDER BY LOWER(a.lens_model) DESC, a.id ASC"
+	case "focallength", "focal_length", "focal":
+		if dir == "ASC" {
+			return " ORDER BY (a.focal_length_mm IS NULL) ASC, a.focal_length_mm ASC, a.id ASC"
+		}
+		return " ORDER BY a.focal_length_mm DESC, a.id ASC"
+	case "aperture", "fnumber", "f_number":
+		if dir == "ASC" {
+			return " ORDER BY (a.f_number IS NULL) ASC, a.f_number ASC, a.id ASC"
+		}
+		return " ORDER BY a.f_number DESC, a.id ASC"
+	case "iso":
+		if dir == "ASC" {
+			return " ORDER BY (a.iso IS NULL) ASC, a.iso ASC, a.id ASC"
+		}
+		return " ORDER BY a.iso DESC, a.id ASC"
+	case "shutterspeed", "shutter_speed", "shutter":
+		if dir == "ASC" {
+			return " ORDER BY (a.exposure_time_sec IS NULL) ASC, a.exposure_time_sec ASC, a.id ASC"
+		}
+		return " ORDER BY a.exposure_time_sec DESC, a.id ASC"
 	default:
 		return fmt.Sprintf(" ORDER BY a.captured_at %s, a.id ASC", dir)
 	}
@@ -768,7 +934,10 @@ func buildOrderBy(f Filter) string {
 const assetColumns = `a.id, a.folder_id, a.rel_path, a.name, a.kind, a.mime_type, a.size_bytes,
 	a.mtime_ns, a.content_hash, a.source_revision, a.width, a.height, a.orientation,
 	a.has_gain_map, a.captured_at, a.imported_at, a.edited_at, a.rating, a.flag,
-	a.color_label, a.edited_by_hdrtoys, a.exif_json`
+	a.color_label, a.edited_by_hdrtoys, a.exif_json,
+	a.camera_make, a.camera_model, a.camera_label, a.lens_model,
+	a.focal_length_mm, a.focal_length_35mm, a.f_number, a.iso,
+	a.exposure_time_sec, a.shutter_speed, a.exposure_bias`
 
 // Count returns the number of assets matching f.
 func (idx *Index) Count(ctx context.Context, f Filter) (int, error) {
@@ -804,7 +973,7 @@ func (idx *Index) Range(ctx context.Context, f Filter, offset, limit int) ([]Ass
 	}
 	defer func() { _ = rows.Close() }()
 
-	assets, err := idx.scanAssets(ctx, rows)
+	assets, err := idx.scanAssets(ctx, rows, !f.OmitFullEXIF)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -846,7 +1015,7 @@ func (idx *Index) GetAsset(ctx context.Context, id string) (*Asset, error) {
 	}
 	defer func() { _ = rows.Close() }()
 
-	list, err := idx.scanAssets(ctx, rows)
+	list, err := idx.scanAssets(ctx, rows, true)
 	if err != nil {
 		return nil, err
 	}
@@ -873,7 +1042,7 @@ func (idx *Index) assetsByIDs(ctx context.Context, ids []string) ([]Asset, error
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
-	return idx.scanAssets(ctx, rows)
+	return idx.scanAssets(ctx, rows, true)
 }
 
 // ResolveAsset locates an asset by opaque ID, content_hash, or relative path / filename hint.
@@ -929,7 +1098,7 @@ func (idx *Index) uniqueAssetByPathOrName(ctx context.Context, key string) (stri
 	return "", false
 }
 
-func (idx *Index) scanAssets(ctx context.Context, rows *sql.Rows) ([]Asset, error) {
+func (idx *Index) scanAssets(ctx context.Context, rows *sql.Rows, includeFullEXIF bool) ([]Asset, error) {
 	var out []Asset
 	for rows.Next() {
 		var (
@@ -939,12 +1108,16 @@ func (idx *Index) scanAssets(ctx context.Context, rows *sql.Rows) ([]Asset, erro
 			edited   int
 			flagStr  string
 			labelStr string
+			ex       indexedEXIF
 		)
 		if err := rows.Scan(
 			&a.ID, &a.FolderID, &a.RelPath, &a.Name, &a.Kind, &a.MIME, &a.SizeBytes,
 			&mtimeNs, &a.ContentHash, &a.SourceRevision, &a.Width, &a.Height, &a.Orientation,
 			&gainMap, &a.CapturedAt, &a.ImportedAt, &a.EditedAt, &a.Rating, &flagStr,
 			&labelStr, &edited, &a.EXIFJSON,
+			&ex.CameraMake, &ex.CameraModel, &ex.CameraLabel, &ex.LensModel,
+			&ex.FocalLengthMM, &ex.FocalLength35MM, &ex.FNumber, &ex.ISO,
+			&ex.ExposureTimeSec, &ex.ShutterSpeed, &ex.ExposureBias,
 		); err != nil {
 			return nil, err
 		}
@@ -960,7 +1133,10 @@ func (idx *Index) scanAssets(ctx context.Context, rows *sql.Rows) ([]Asset, erro
 			a.ColorLabel = &v
 		}
 		a.Keywords = []string{}
-		a.EXIF = buildFullEXIF(a)
+		a.EXIFSummary = ex.toSummary()
+		if includeFullEXIF {
+			a.EXIF = buildFullEXIF(a)
+		}
 		idx.attachPaths(&a)
 		out = append(out, a)
 	}
@@ -1589,7 +1765,11 @@ func buildFullEXIF(a Asset) map[string]any {
 		m["aperture"] = nil
 	}
 	if _, ok := m["shutterSpeed"]; !ok {
-		m["shutterSpeed"] = nil
+		if sh, ok2 := m["shutter"].(string); ok2 && sh != "" {
+			m["shutterSpeed"] = sh
+		} else {
+			m["shutterSpeed"] = nil
+		}
 	}
 	if _, ok := m["focalLength"]; !ok {
 		m["focalLength"] = nil

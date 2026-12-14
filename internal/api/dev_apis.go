@@ -33,9 +33,9 @@ type devFaultConfig struct {
 
 func (s *Server) extraRoutes() []RouteSpec {
 	return []RouteSpec{
-		{Method: http.MethodPost, Pattern: "/__dev/reset", Auth: auth.AuthDevOnly, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 500, Handler: s.handleDevReset},
-		{Method: http.MethodPost, Pattern: "/__dev/fault", Auth: auth.AuthDevOnly, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 50, Handler: s.handleDevFault},
-		{Method: http.MethodGet, Pattern: "/__dev/stats", Auth: auth.AuthDevOnly, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 50, Handler: s.handleDevStats},
+		{Method: http.MethodPost, Pattern: "/__dev/reset", Auth: auth.AuthDevOnly, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 150, Handler: s.handleDevReset},
+		{Method: http.MethodPost, Pattern: "/__dev/fault", Auth: auth.AuthDevOnly, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 2, Handler: s.handleDevFault},
+		{Method: http.MethodGet, Pattern: "/__dev/stats", Auth: auth.AuthDevOnly, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 3, Handler: s.handleDevStats},
 	}
 }
 

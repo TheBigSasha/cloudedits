@@ -55,6 +55,7 @@ func (idx *Index) IndexFile(ctx context.Context, folderID, relPosix string) (*As
 		mtimeNs:        info.ModTime().UTC().UnixNano(),
 		sidecarMtimeNs: sidecar.ChangeStamp(fc.Path, sidecarRoot, relPosix),
 		thumbStamp:     sidecar.EditThumbnailStamp(sidecarRoot, relPosix),
+		exifVersion:    currentEXIFVersion,
 	}
 	row := idx.buildRow(fc, sidecarRoot, assetID, absPath, relPosix, stamp, info)
 	row.known, row.prev = known != nil, derefStamp(known)
@@ -94,9 +95,9 @@ func derefStamp(s *fileStamp) fileStamp {
 func (idx *Index) knownStamp(ctx context.Context, assetID string) (*fileStamp, error) {
 	var st fileStamp
 	err := idx.db.QueryRowContext(ctx, `
-		SELECT a.size_bytes, a.mtime_ns, a.sidecar_mtime_ns, COALESCE(s.thumb_stamp, 0)
+		SELECT a.size_bytes, a.mtime_ns, a.sidecar_mtime_ns, COALESCE(s.thumb_stamp, 0), a.exif_version
 		FROM assets a LEFT JOIN asset_feed_state s ON s.asset_id = a.id
-		WHERE a.id = ?`, assetID).Scan(&st.sizeBytes, &st.mtimeNs, &st.sidecarMtimeNs, &st.thumbStamp)
+		WHERE a.id = ?`, assetID).Scan(&st.sizeBytes, &st.mtimeNs, &st.sidecarMtimeNs, &st.thumbStamp, &st.exifVersion)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil

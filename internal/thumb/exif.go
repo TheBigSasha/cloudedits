@@ -25,9 +25,9 @@ type EXIFMeta struct {
 	Fields      map[string]any
 }
 
-// ProbeEXIF reads header-only EXIF metadata from JPEG, TIFF/RAW (DNG, CR2,
-// NEF, ARW, ORF, RW2, PEF, SRW), or Fujifilm RAF containers. Never decodes
-// pixels and never extracts GPS coordinates.
+// ProbeEXIF reads header-only EXIF metadata from JPEG, PNG (eXIf), WebP (EXIF),
+// TIFF/RAW (DNG, CR2, NEF, ARW, ORF, RW2, PEF, SRW), ISO BMFF (CR3, HEIC, AVIF),
+// or Fujifilm RAF containers. Never decodes pixels and never extracts GPS coordinates.
 func ProbeEXIF(filePath string) (meta EXIFMeta) {
 	meta.Orientation = 1
 	f, err := os.Open(filePath)
@@ -63,6 +63,13 @@ func probeEXIFFromHeader(hdr []byte, ra io.ReaderAt) (meta EXIFMeta) {
 			if jn >= 12 {
 				return ParseEXIFBytes(jbuf[:jn])
 			}
+		}
+	}
+
+	// ISO BMFF (Canon CR3, HEIC, HEIF, AVIF): parse CMT1+CMT2 (CR3) or embedded Exif header.
+	if len(hdr) >= 12 && string(hdr[4:8]) == "ftyp" {
+		if m, ok := parseISOBMFFEXIF(hdr); ok {
+			return m
 		}
 	}
 
@@ -145,8 +152,14 @@ func ParseEXIFBytes(data []byte) EXIFMeta {
 					fields["aperture"] = roundFloat(float64(num)/float64(den), 2)
 				}
 			case 0x8827: // ISOSpeedRatings / PhotographicSensitivity
-				if v, ok := readEXIFUint(tiff, bo, typ, count, valOff); ok && v > 0 {
+				if v, ok := readEXIFUint(tiff, bo, typ, count, valOff); ok && v > 0 && v < 65535 {
 					fields["iso"] = int(v)
+				}
+			case 0x8832, 0x8833: // RecommendedExposureIndex / ISOSpeed (high-ISO fallback)
+				if _, exists := fields["iso"]; !exists {
+					if v, ok := readEXIFUint(tiff, bo, typ, count, valOff); ok && v > 0 {
+						fields["iso"] = int(v)
+					}
 				}
 			case 0x9003: // DateTimeOriginal
 				if s := readEXIFASCII(tiff, typ, count, valOff); s != "" {
@@ -225,9 +238,62 @@ func locateTIFFHeader(data []byte) []byte {
 		return nil
 	}
 	// Direct TIFF / RAW container (DNG, CR2, NEF, ARW, ORF, RW2, PEF, SRW, TIFF).
-	if (data[0] == 'I' && data[1] == 'I' && data[2] == 0x2A && data[3] == 0x00) ||
-		(data[0] == 'M' && data[1] == 'M' && data[2] == 0x00 && data[3] == 0x2A) {
+	if isTIFFHeader(data) {
 		return data
+	}
+	// PNG: scan chunks for raw TIFF eXIf chunk.
+	if len(data) >= 16 && string(data[:8]) == "\x89PNG\r\n\x1a\n" {
+		pos := 8
+		for chunks := 0; chunks < 64 && pos+12 <= len(data); chunks++ {
+			chunkLen := int(binary.BigEndian.Uint32(data[pos : pos+4]))
+			chunkType := string(data[pos+4 : pos+8])
+			if chunkLen < 0 || pos+12+chunkLen > len(data) {
+				break
+			}
+			if chunkType == "eXIf" {
+				body := data[pos+8 : pos+8+chunkLen]
+				if isTIFFHeader(body) {
+					return body
+				}
+			}
+			if chunkType == "IDAT" || chunkType == "IEND" {
+				break
+			}
+			pos += 12 + chunkLen
+		}
+		return nil
+	}
+	// WebP (RIFF....WEBP): scan RIFF chunks for EXIF chunk.
+	if len(data) >= 20 && string(data[:4]) == "RIFF" && string(data[8:12]) == "WEBP" {
+		pos := 12
+		for chunks := 0; chunks < 64 && pos+8 <= len(data); chunks++ {
+			fourCC := string(data[pos : pos+4])
+			chunkLen := int(binary.LittleEndian.Uint32(data[pos+4 : pos+8]))
+			if chunkLen < 0 || pos+8+chunkLen > len(data) {
+				break
+			}
+			if fourCC == "EXIF" {
+				body := data[pos+8 : pos+8+chunkLen]
+				if bytes.HasPrefix(body, []byte("Exif\x00\x00")) {
+					body = body[6:]
+				}
+				if isTIFFHeader(body) {
+					return body
+				}
+			}
+			padded := chunkLen + (chunkLen & 1)
+			pos += 8 + padded
+		}
+		return nil
+	}
+	// ISO BMFF (HEIC/AVIF/CR3) fallback when ParseEXIFBytes is called directly.
+	if len(data) >= 12 && string(data[4:8]) == "ftyp" {
+		if idx := bytes.Index(data, []byte("Exif\x00\x00")); idx >= 0 && idx+14 <= len(data) {
+			if cand := data[idx+6:]; isTIFFHeader(cand) {
+				return cand
+			}
+		}
+		return nil
 	}
 	// JPEG: scan segments before SOS for APP1 "Exif\x00\x00".
 	if data[0] != 0xFF || data[1] != 0xD8 {
@@ -414,4 +480,153 @@ func parseEXIFTimestamp(dt, offset string) (string, bool) {
 		return "", false
 	}
 	return t.UTC().Format(time.RFC3339), true
+}
+
+func isTIFFHeader(b []byte) bool {
+	if len(b) < 8 {
+		return false
+	}
+	return (b[0] == 'I' && b[1] == 'I' && b[2] == 0x2A && b[3] == 0x00) ||
+		(b[0] == 'M' && b[1] == 'M' && b[2] == 0x00 && b[3] == 0x2A)
+}
+
+// parseISOBMFFEXIF extracts header-only EXIF metadata from ISO BMFF containers
+// (Canon CR3 CMT1+CMT2 TIFF boxes or HEIC/AVIF embedded Exif\x00\x00 blocks).
+func parseISOBMFFEXIF(hdr []byte) (EXIFMeta, bool) {
+	var cmt1, cmt2 []byte
+	findBox := func(tag []byte) []byte {
+		idx := bytes.Index(hdr, tag)
+		if idx < 4 || idx+4 > len(hdr) {
+			return nil
+		}
+		boxLen := int(binary.BigEndian.Uint32(hdr[idx-4 : idx]))
+		if boxLen < 16 || idx-4+boxLen > len(hdr) {
+			return nil
+		}
+		payload := hdr[idx+4 : idx-4+boxLen]
+		if isTIFFHeader(payload) {
+			return payload
+		}
+		return nil
+	}
+	cmt1 = findBox([]byte("CMT1"))
+	cmt2 = findBox([]byte("CMT2"))
+	if len(cmt1) > 0 || len(cmt2) > 0 {
+		meta := EXIFMeta{Orientation: 1}
+		if len(cmt1) > 0 {
+			meta = ParseEXIFBytes(cmt1)
+		}
+		if len(cmt2) > 0 {
+			sub := parseDirectExifIFDTIFF(cmt2)
+			if meta.Fields == nil && len(sub.Fields) > 0 {
+				meta.Fields = map[string]any{}
+			}
+			for k, v := range sub.Fields {
+				meta.Fields[k] = v
+			}
+			if sub.CapturedAt != "" {
+				meta.CapturedAt = sub.CapturedAt
+			}
+		}
+		if len(meta.Fields) > 0 || meta.CapturedAt != "" {
+			return meta, true
+		}
+	}
+	if idx := bytes.Index(hdr, []byte("Exif\x00\x00")); idx >= 0 && idx+14 <= len(hdr) {
+		if cand := hdr[idx+6:]; isTIFFHeader(cand) {
+			m := ParseEXIFBytes(cand)
+			if len(m.Fields) > 0 || m.CapturedAt != "" {
+				return m, true
+			}
+		}
+	}
+	return EXIFMeta{Orientation: 1}, false
+}
+
+// parseDirectExifIFDTIFF parses a standalone TIFF header whose IFD0 holds
+// ExifIFD tags directly (used by Canon CR3 CMT2 boxes).
+func parseDirectExifIFDTIFF(tiff []byte) EXIFMeta {
+	meta := EXIFMeta{Orientation: 1}
+	if !isTIFFHeader(tiff) {
+		return meta
+	}
+	var bo binary.ByteOrder = binary.BigEndian
+	if tiff[0] == 'I' {
+		bo = binary.LittleEndian
+	}
+	ifd0Off := int(bo.Uint32(tiff[4:8]))
+	if ifd0Off < 8 || ifd0Off >= len(tiff) {
+		return meta
+	}
+	fields := map[string]any{}
+	var dtOriginal, dtDigitized, offsetOriginal, offsetDigitized string
+	walkIFD(tiff, bo, ifd0Off, func(tag, typ uint16, count uint32, valOff int) {
+		switch tag {
+		case 0x829A:
+			if num, den, ok := readEXIFURational(tiff, bo, typ, count, valOff); ok && den > 0 && num > 0 {
+				fields["exposureTime"] = roundFloat(float64(num)/float64(den), 6)
+				fields["shutter"] = formatShutter(num, den)
+			}
+		case 0x829D:
+			if num, den, ok := readEXIFURational(tiff, bo, typ, count, valOff); ok && den > 0 && num > 0 {
+				fields["aperture"] = roundFloat(float64(num)/float64(den), 2)
+			}
+		case 0x8827:
+			if v, ok := readEXIFUint(tiff, bo, typ, count, valOff); ok && v > 0 && v < 65535 {
+				fields["iso"] = int(v)
+			}
+		case 0x8832, 0x8833:
+			if _, exists := fields["iso"]; !exists {
+				if v, ok := readEXIFUint(tiff, bo, typ, count, valOff); ok && v > 0 {
+					fields["iso"] = int(v)
+				}
+			}
+		case 0x9003:
+			if s := readEXIFASCII(tiff, typ, count, valOff); s != "" {
+				dtOriginal = s
+			}
+		case 0x9004:
+			if s := readEXIFASCII(tiff, typ, count, valOff); s != "" {
+				dtDigitized = s
+			}
+		case 0x9011:
+			if s := readEXIFASCII(tiff, typ, count, valOff); s != "" {
+				offsetOriginal = s
+			}
+		case 0x9012:
+			if s := readEXIFASCII(tiff, typ, count, valOff); s != "" {
+				offsetDigitized = s
+			}
+		case 0x9204:
+			if num, den, ok := readEXIFSRational(tiff, bo, typ, count, valOff); ok && den != 0 {
+				fields["exposureBias"] = roundFloat(float64(num)/float64(den), 2)
+			}
+		case 0x920A:
+			if num, den, ok := readEXIFURational(tiff, bo, typ, count, valOff); ok && den > 0 && num > 0 {
+				fields["focalLength"] = roundFloat(float64(num)/float64(den), 2)
+			}
+		case 0xA405:
+			if v, ok := readEXIFUint(tiff, bo, typ, count, valOff); ok && v > 0 {
+				fields["focalLength35mm"] = int(v)
+			}
+		case 0xA434:
+			if s := readEXIFASCII(tiff, typ, count, valOff); s != "" {
+				fields["lens"] = s
+			}
+		}
+	})
+	rawDT, rawOff := dtOriginal, offsetOriginal
+	if rawDT == "" {
+		rawDT, rawOff = dtDigitized, offsetDigitized
+	}
+	if rawDT != "" {
+		fields["dateTimeOriginal"] = rawDT
+		if ts, ok := parseEXIFTimestamp(rawDT, rawOff); ok {
+			meta.CapturedAt = ts
+		}
+	}
+	if len(fields) > 0 {
+		meta.Fields = fields
+	}
+	return meta
 }
