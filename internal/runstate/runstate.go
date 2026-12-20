@@ -127,6 +127,7 @@ type Status struct {
 	State       State     `json:"state"`
 	Mode        string    `json:"mode,omitempty"` // "tsnet" | "listen"
 	URL         string    `json:"url,omitempty"`
+	LocalURL    string    `json:"localUrl,omitempty"`
 	ListenAddr  string    `json:"listenAddr,omitempty"`
 	FQDN        string    `json:"fqdn,omitempty"`
 	TailscaleIP string    `json:"tailscaleIp,omitempty"`

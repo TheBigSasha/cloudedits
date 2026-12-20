@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -606,14 +607,20 @@ func cmdServe(args []string) int {
 	}
 
 	var (
-		ln     net.Listener
-		tsNode *tsnetnode.Node
-		pubURL = strings.TrimSpace(*publicURL)
+		ln       net.Listener
+		localLn  net.Listener
+		localURL string
+		tsNode   *tsnetnode.Node
+		pubURL   = strings.TrimSpace(*publicURL)
 	)
 
 	if *useTsnet {
 		// Fail before joining the tailnet rather than after.
 		if err := checkTestBuildExposure(api.HasTestRoutes(), nil, *allowDevNetwork); err != nil {
+			return fail(exitUsage, "ERROR: %v", err)
+		}
+		localAddr, explicitLocal, err := resolveTsnetLocalListenAddr(*listen, cfg.ListenAddr)
+		if err != nil {
 			return fail(exitUsage, "ERROR: %v", err)
 		}
 		node, err := tsnetnode.Start(ctx, tsnetOptions(cfg, strings.TrimSpace(os.Getenv("TS_AUTHKEY"))))
@@ -646,6 +653,23 @@ func cmdServe(args []string) int {
 		if err != nil {
 			return fail(exitActionRequired, "tsnet ListenTLS failed: %v", err)
 		}
+		// Optionally bind the configured loopback HTTP listener alongside tsnet so
+		// same-machine clients bypass userspace WireGuard/gVisor TCP entirely.
+		if localAddr != "" {
+			cand, lerr := net.Listen("tcp", localAddr)
+			if lerr != nil {
+				if explicitLocal {
+					_ = ln.Close()
+					return fail(exitStorage, "listen %s: %v", localAddr, lerr)
+				}
+				fmt.Fprintf(os.Stderr, "warning: could not bind loopback listener %s (continuing with tsnet only): %v\n", localAddr, lerr)
+			} else {
+				localLn = cand
+				defer func() { _ = localLn.Close() }()
+				localURL = "http://" + localLn.Addr().String()
+				identity.AllowLoopback = true
+			}
+		}
 	} else {
 		addr := strings.TrimSpace(*listen)
 		if addr == "" {
@@ -665,6 +689,11 @@ func cmdServe(args []string) int {
 	defer func() { _ = ln.Close() }()
 	if err := checkTestBuildExposure(api.HasTestRoutes(), ln.Addr(), *allowDevNetwork); err != nil {
 		return fail(exitUsage, "ERROR: %v", err)
+	}
+	if localLn != nil {
+		if err := checkTestBuildExposure(api.HasTestRoutes(), localLn.Addr(), *allowDevNetwork); err != nil {
+			return fail(exitUsage, "ERROR: %v", err)
+		}
 	}
 
 	sessions := auth.NewSessionManager(30 * time.Minute)
@@ -695,7 +724,7 @@ func cmdServe(args []string) int {
 	cnt, _ := idx.Count(ctx, index.Filter{})
 	loadedFolders := folderPaths(idx.Folders())
 	status.update(func(st *runstate.Status) {
-		st.State, st.URL, st.ListenAddr, st.IndexedAssets = runstate.StateServing, pubURL, ln.Addr().String(), cnt
+		st.State, st.URL, st.LocalURL, st.ListenAddr, st.IndexedAssets = runstate.StateServing, pubURL, localURL, ln.Addr().String(), cnt
 		st.LoadedFolders = loadedFolders
 		st.Mode = "listen"
 		if tsNode != nil {
@@ -740,12 +769,20 @@ func cmdServe(args []string) int {
 		cancelReload()
 		reloadWG.Wait()
 	}()
+	listeners := []net.Listener{ln}
+	if localLn != nil {
+		listeners = append(listeners, localLn)
+	}
 	if tsNode != nil && tsNode.TailscaleIP() != "" {
-		logf("cloudedits %s serving %s (Tailscale IP %s, %d assets already indexed, %d folders)", version, pubURL, tsNode.TailscaleIP(), cnt, len(loadedFolders))
+		if localURL != "" {
+			logf("cloudedits %s serving %s (local %s, Tailscale IP %s, %d assets already indexed, %d folders)", version, pubURL, localURL, tsNode.TailscaleIP(), cnt, len(loadedFolders))
+		} else {
+			logf("cloudedits %s serving %s (Tailscale IP %s, %d assets already indexed, %d folders)", version, pubURL, tsNode.TailscaleIP(), cnt, len(loadedFolders))
+		}
 	} else {
 		logf("cloudedits %s serving %s (%d assets already indexed, %d folders)", version, pubURL, cnt, len(loadedFolders))
 	}
-	if err := serveUntilDone(ctx, ln, apiSrv, idx, !*noWatch, logf); err != nil {
+	if err := serveListenersUntilDone(ctx, listeners, apiSrv, idx, !*noWatch, logf); err != nil {
 		return fail(exitStorage, "serve error: %v", err)
 	}
 	status.update(func(st *runstate.Status) { st.State = runstate.StateStopped })
@@ -770,7 +807,14 @@ const shutdownGrace = 5 * time.Second
 // in-flight requests have drained within shutdownGrace, and the background
 // scan has stopped. The caller may close the index as soon as it returns.
 func serveUntilDone(ctx context.Context, ln net.Listener, handler http.Handler, idx backgroundIndexer, watch bool, logf func(string, ...any)) error {
-	srv := newHTTPServer(handler)
+	return serveListenersUntilDone(ctx, []net.Listener{ln}, handler, idx, watch, logf)
+}
+
+func serveListenersUntilDone(ctx context.Context, listeners []net.Listener, handler http.Handler, idx backgroundIndexer, watch bool, logf func(string, ...any)) error {
+	servers := make([]*http.Server, len(listeners))
+	for i := range listeners {
+		servers[i] = newHTTPServer(handler)
+	}
 
 	bgCtx, stopBackground := context.WithCancel(ctx)
 	indexed := make(chan struct{})
@@ -792,29 +836,56 @@ func serveUntilDone(ctx context.Context, ln net.Listener, handler http.Handler, 
 		}
 	}()
 
-	serveErr := make(chan error, 1)
-	go func() { serveErr <- srv.Serve(ln) }()
+	serveErr := make(chan error, len(listeners))
+	for i, l := range listeners {
+		srv := servers[i]
+		ln := l
+		go func() { serveErr <- srv.Serve(ln) }()
+	}
 
-	var err error
-	select {
-	case err = <-serveErr:
-	case <-ctx.Done():
+	shutdownAll := func() {
 		shutCtx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
-		if shutErr := srv.Shutdown(shutCtx); shutErr != nil {
-			// Requests still running after the grace period (for example a
-			// long original download) are cut off rather than left to race
-			// the index close.
-			_ = srv.Close()
+		defer cancel()
+		var wg sync.WaitGroup
+		for _, srv := range servers {
+			wg.Add(1)
+			go func(s *http.Server) {
+				defer wg.Done()
+				if shutErr := s.Shutdown(shutCtx); shutErr != nil {
+					// Requests still running after the grace period (for example a
+					// long original download) are cut off rather than left to race
+					// the index close.
+					_ = s.Close()
+				}
+			}(srv)
 		}
-		cancel()
-		err = <-serveErr
+		wg.Wait()
+	}
+
+	var firstErr error
+	select {
+	case err := <-serveErr:
+		firstErr = err
+		shutdownAll()
+		for i := 1; i < len(listeners); i++ {
+			if err := <-serveErr; err != nil && !errors.Is(err, http.ErrServerClosed) && (firstErr == nil || errors.Is(firstErr, http.ErrServerClosed)) {
+				firstErr = err
+			}
+		}
+	case <-ctx.Done():
+		shutdownAll()
+		for i := 0; i < len(listeners); i++ {
+			if err := <-serveErr; err != nil && !errors.Is(err, http.ErrServerClosed) && (firstErr == nil || errors.Is(firstErr, http.ErrServerClosed)) {
+				firstErr = err
+			}
+		}
 	}
 	stopBackground()
 	<-indexed
-	if errors.Is(err, http.ErrServerClosed) {
+	if errors.Is(firstErr, http.ErrServerClosed) {
 		return nil
 	}
-	return err
+	return firstErr
 }
 
 func cmdStatus(args []string) int {
@@ -1670,9 +1741,41 @@ func openBrowser(rawURL string) error {
 // clients and idle keep-alive connections are reaped, so a peer cannot pin
 // file descriptors indefinitely. Body reads and response writes stay
 // unbounded in time because originals and renders are legitimately large.
+// isLoopbackListenAddr reports whether addr parses to an explicit loopback IP
+// literal with a port (e.g. 127.0.0.1:8787 or [::1]:8787). Hostnames such as
+// "localhost" are rejected so DNS/hosts entries can never widen bind scope.
+func isLoopbackListenAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return false
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.IsLoopback()
+}
+
+// resolveTsnetLocalListenAddr returns the optional loopback HTTP listen address
+// to bind alongside --tsnet. An explicit --listen flag must be loopback (and
+// fails hard on bind error); cfg.ListenAddr is used best-effort when loopback.
+func resolveTsnetLocalListenAddr(flagListen, cfgListen string) (addr string, explicit bool, err error) {
+	if trimmed := strings.TrimSpace(flagListen); trimmed != "" {
+		if !isLoopbackListenAddr(trimmed) {
+			return "", true, fmt.Errorf("--listen %q alongside --tsnet must be a loopback IP address (e.g. 127.0.0.1:8787)", trimmed)
+		}
+		return trimmed, true, nil
+	}
+	if trimmed := strings.TrimSpace(cfgListen); trimmed != "" && isLoopbackListenAddr(trimmed) {
+		return trimmed, false, nil
+	}
+	return "", false, nil
+}
+
 func newHTTPServer(h http.Handler) *http.Server {
+	var protocols http.Protocols
+	protocols.SetHTTP1(true)
+	protocols.SetHTTP2(true)
 	return &http.Server{
 		Handler:           h,
+		Protocols:         &protocols,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 	}
