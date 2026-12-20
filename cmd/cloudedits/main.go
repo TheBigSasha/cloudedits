@@ -38,7 +38,6 @@ import (
 	"github.com/thebigsasha/cloudedits/internal/sidecar"
 	"github.com/thebigsasha/cloudedits/internal/thumb"
 	"github.com/thebigsasha/cloudedits/internal/tsnetnode"
-	"golang.org/x/net/http2"
 	"golang.org/x/term"
 )
 
@@ -608,11 +607,11 @@ func cmdServe(args []string) int {
 	}
 
 	var (
-		ln          net.Listener
-		localLn     net.Listener
-		localURL    string
-		tsNode      *tsnetnode.Node
-		pubURL      = strings.TrimSpace(*publicURL)
+		ln       net.Listener
+		localLn  net.Listener
+		localURL string
+		tsNode   *tsnetnode.Node
+		pubURL   = strings.TrimSpace(*publicURL)
 	)
 
 	if *useTsnet {
@@ -1771,13 +1770,15 @@ func resolveTsnetLocalListenAddr(flagListen, cfgListen string) (addr string, exp
 }
 
 func newHTTPServer(h http.Handler) *http.Server {
-	srv := &http.Server{
+	var protocols http.Protocols
+	protocols.SetHTTP1(true)
+	protocols.SetHTTP2(true)
+	return &http.Server{
 		Handler:           h,
+		Protocols:         &protocols,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 	}
-	_ = http2.ConfigureServer(srv, &http2.Server{})
-	return srv
 }
 
 // resolveTokenAuth merges the token settings from config.json with the

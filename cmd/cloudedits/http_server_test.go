@@ -13,8 +13,6 @@ import (
 	"net/http"
 	"testing"
 	"time"
-
-	"golang.org/x/net/http2"
 )
 
 func TestHTTPServerReapsIdleAndSlowHeaderConnections(t *testing.T) {
@@ -63,8 +61,11 @@ func TestHTTPServerNegotiatesHTTP2OverTLSListener(t *testing.T) {
 	go func() { _ = srv.Serve(tlsLn) }()
 	defer func() { _ = srv.Close() }()
 
+	var protocols http.Protocols
+	protocols.SetHTTP2(true)
 	client := &http.Client{
-		Transport: &http2.Transport{
+		Transport: &http.Transport{
+			Protocols:       &protocols,
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 		},
 		Timeout: 5 * time.Second,
