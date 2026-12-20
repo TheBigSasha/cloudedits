@@ -148,3 +148,40 @@ func TestServeDrainsInFlightRequestBeforeReturning(t *testing.T) {
 		t.Fatalf("in-flight response = %q", got)
 	}
 }
+
+func TestServeMultipleListenersServesBothAndDrainsCleanly(t *testing.T) {
+	ln1 := listenLoopback(t)
+	ln2 := listenLoopback(t)
+	idx := newGatedIndexer()
+	close(idx.scanRelease)
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, r.URL.Path)
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- serveListenersUntilDone(ctx, []net.Listener{ln1, ln2}, handler, idx, false, t.Logf) }()
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	for _, tc := range []struct {
+		ln   net.Listener
+		path string
+	}{
+		{ln1, "/tsnet-sim"},
+		{ln2, "/loopback-sim"},
+	} {
+		resp, err := client.Get("http://" + tc.ln.Addr().String() + tc.path)
+		if err != nil {
+			t.Fatalf("GET %s failed: %v", tc.path, err)
+		}
+		got, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if string(got) != tc.path {
+			t.Fatalf("GET %s = %q, want %q", tc.path, got, tc.path)
+		}
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("serveListenersUntilDone: %v", err)
+	}
+}

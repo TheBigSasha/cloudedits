@@ -5,6 +5,7 @@ package tsnetnode
 
 import (
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
@@ -183,12 +184,25 @@ func Start(ctx context.Context, opts Options) (*Node, error) {
 	return n, nil
 }
 
-// ListenTLS opens a TLS listener on :443 with automatic Let's Encrypt certs.
+// ListenTLS opens a TLS listener on :443 with automatic Let's Encrypt certs
+// and ALPN HTTP/2 negotiation ("h2", "http/1.1") so clients multiplex streams
+// cleanly over the embedded tsnet stack instead of falling back to HTTP/1.1.
 func (n *Node) ListenTLS() (net.Listener, error) {
-	if n == nil || n.srv == nil {
+	if n == nil || n.srv == nil || n.lc == nil {
 		return nil, errors.New("tsnet node not started")
 	}
-	return n.srv.ListenTLS("tcp", ":443")
+	if len(n.srv.CertDomains()) == 0 {
+		return nil, ErrHTTPSNotEnabled
+	}
+	rawLn, err := n.srv.Listen("tcp", ":443")
+	if err != nil {
+		return nil, err
+	}
+	return tls.NewListener(rawLn, &tls.Config{
+		GetCertificate: n.lc.GetCertificate,
+		NextProtos:     []string{"h2", "http/1.1"},
+		MinVersion:     tls.VersionTLS12,
+	}), nil
 }
 
 // FQDN returns the node's MagicDNS hostname (e.g. library.tailnet.ts.net).
