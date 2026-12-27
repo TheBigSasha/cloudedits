@@ -90,6 +90,7 @@ type Server struct {
 	updateStatus  map[string]any
 	ingest        *ingestState
 	exports       *exportManager
+	inference     *inferenceManager
 	routes        []RouteSpec
 	mux           *http.ServeMux
 	handler       http.Handler
@@ -148,14 +149,17 @@ func New(opts Options) (*Server, error) {
 		v1Clock:   hlc.NewClock("v1", func() time.Time { return time.UnixMilli(1) }),
 		streamSem: make(chan struct{}, maxConcurrentStreams),
 		storage: StorageOptions{
-			ImportDir:     opts.Storage.ImportDir,
-			ExportDir:     opts.Storage.ExportDir,
-			ExportCommand: append([]string(nil), opts.Storage.ExportCommand...),
+			ImportDir:        opts.Storage.ImportDir,
+			ExportDir:        opts.Storage.ExportDir,
+			ExportCommand:    append([]string(nil), opts.Storage.ExportCommand...),
+			InferenceCommand: append([]string(nil), opts.Storage.InferenceCommand...),
 		},
-		ingest:  newIngestState(),
-		exports: newExportManager(),
+		ingest:    newIngestState(),
+		exports:   newExportManager(),
+		inference: newInferenceManager(),
 	}
 	s.hydrateExportJobs()
+	s.hydrateInferenceJobs()
 
 	routes := s.coreRoutes()
 	routes = append(routes, s.extraRoutes()...)
@@ -252,6 +256,11 @@ func (s *Server) coreRoutes() []RouteSpec {
 		{Method: http.MethodGet, Pattern: "/assets/{id}/aux/{channel}", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 4, Handler: s.handleGetAuxChannel},
 		{Method: http.MethodPut, Pattern: "/assets/{id}/aux/{channel}", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 30, Handler: s.handlePutAuxChannel},
 		{Method: http.MethodDelete, Pattern: "/assets/{id}/aux/{channel}", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 20, Handler: s.handleDeleteAuxChannel},
+		{Method: http.MethodGet, Pattern: "/assets/{id}/artifacts", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 6, Handler: s.handleListAssetArtifacts},
+		{Method: http.MethodHead, Pattern: "/assets/{id}/artifacts/{artifact}", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 4, Handler: s.handleHeadAssetArtifact},
+		{Method: http.MethodGet, Pattern: "/assets/{id}/artifacts/{artifact}", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 4, Handler: s.handleGetAssetArtifact},
+		{Method: http.MethodPut, Pattern: "/assets/{id}/artifacts/{artifact}", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 30, Handler: s.handlePutAssetArtifact},
+		{Method: http.MethodDelete, Pattern: "/assets/{id}/artifacts/{artifact}", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 20, Handler: s.handleDeleteAssetArtifact},
 		{Method: http.MethodPost, Pattern: "/assets/{id}/renders", Auth: auth.AuthAuthenticated, Permission: auth.PermVariantsWrite, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 35, Handler: s.handlePostRender},
 		{Method: http.MethodGet, Pattern: "/assets/{id}/renders", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 5, Handler: s.handleListRenders},
 
@@ -278,6 +287,21 @@ func (s *Server) coreRoutes() []RouteSpec {
 		{Method: http.MethodGet, Pattern: "/presets/{presetId}", Auth: auth.AuthAuthenticated, Permission: auth.PermLibraryRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 3, Handler: s.handleGetPreset},
 		{Method: http.MethodPut, Pattern: "/presets/{presetId}", Auth: auth.AuthAuthenticated, Permission: auth.PermEditsWrite, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 30, Handler: s.handlePutPreset},
 		{Method: http.MethodDelete, Pattern: "/presets/{presetId}", Auth: auth.AuthAuthenticated, Permission: auth.PermEditsWrite, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 20, Handler: s.handleDeletePreset},
+
+		{Method: http.MethodGet, Pattern: "/blobs/cube", Auth: auth.AuthAuthenticated, Permission: auth.PermLibraryRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 4, Handler: s.handleListCubeBlobs},
+		{Method: http.MethodPost, Pattern: "/blobs/cube", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 30, Handler: s.handlePostCubeBlob},
+		{Method: http.MethodHead, Pattern: "/blobs/cube/{sha256}", Auth: auth.AuthAuthenticated, Permission: auth.PermLibraryRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 4, Handler: s.handleHeadCubeBlob},
+		{Method: http.MethodGet, Pattern: "/blobs/cube/{sha256}", Auth: auth.AuthAuthenticated, Permission: auth.PermLibraryRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 4, Handler: s.handleGetCubeBlob},
+		{Method: http.MethodPut, Pattern: "/blobs/cube/{sha256}", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 30, Handler: s.handlePutCubeBlob},
+		{Method: http.MethodDelete, Pattern: "/blobs/cube/{sha256}", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 20, Handler: s.handleDeleteCubeBlob},
+
+		{Method: http.MethodPost, Pattern: "/inference/depth", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 10, Handler: s.handleCreateDepthJob},
+		{Method: http.MethodPost, Pattern: "/inference/denoise", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 10, Handler: s.handleCreateDenoiseJob},
+		{Method: http.MethodGet, Pattern: "/inference/jobs", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 3, Handler: s.handleListInferenceJobs},
+		{Method: http.MethodGet, Pattern: "/inference/jobs/{jobId}", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 2, Handler: s.handleGetInferenceJob},
+		{Method: http.MethodDelete, Pattern: "/inference/jobs/{jobId}", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 3, Handler: s.handleDeleteInferenceJob},
+		{Method: http.MethodGet, Pattern: "/inference/jobs/{jobId}/events", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 3, Handler: s.handleInferenceJobEvents},
+		{Method: http.MethodGet, Pattern: "/inference/jobs/{jobId}/items/{index}/result", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 4, Handler: s.handleGetInferenceItemResult},
 	}
 }
 
@@ -375,9 +399,9 @@ func (s *Server) withHeadersLaw(next http.Handler) http.Handler {
 				return
 			}
 			h.Set("Access-Control-Allow-Origin", origin)
-			h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+			h.Set("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, DELETE, OPTIONS")
 			h.Set("Access-Control-Allow-Headers", corsAllowHeaders)
-			h.Set("Access-Control-Expose-Headers", "Content-Disposition, Content-Range, ETag, X-HDRT-Source-Revision, X-HDRT-Tier-Source, X-HDRT-Aux-Channel, Server-Timing")
+			h.Set("Access-Control-Expose-Headers", "Content-Disposition, Content-Range, Content-Length, ETag, X-Content-SHA256, X-HDRT-Source-Revision, X-HDRT-Tier-Source, X-HDRT-Aux-Channel, X-HDRT-Artifact, Server-Timing")
 		}
 
 		if r.Method == http.MethodOptions {
@@ -537,6 +561,7 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 		"thumbnails":        "server",
 		"editThumbnails":    "server",
 		"auxiliaryChannels": true,
+		"photoArtifacts":    s.photoArtifactsCaps(),
 		"ratings":           true,
 		"colorLabels":       true,
 		"keywords":          true,
@@ -552,6 +577,7 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 		"presets":           true,
 		"ingest":            s.ingestCaps(),
 		"serverExport":      s.serverExportCaps(),
+		"inference":         s.inferenceCaps(),
 		"blobs":             []string{"t0", "t1", "t2", "original"},
 		"facets":            true,
 		"exifIndex":         true,
@@ -583,15 +609,20 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 		"permissions": perms,
 		"auth":        s.gate.Describe(),
 		"limits": map[string]any{
-			"maxOpsBatch":           maxOpsBatch,
-			"maxOpsBodyBytes":       maxOpsBodyBytes,
-			"maxRangeLimit":         maxRangeLimit,
-			"maxCursorLimit":        maxCursorLimit,
-			"maxEditThumbnailBytes": maxEditThumbnailBytes,
-			"maxAuxChannelBytes":    MaxAuxChannelBytes,
-			"maxRenderBytes":        maxRenderBytes,
-			"maxImportBatch":        maxImportBatch,
-			"maxExportBatch":        maxExportBatch,
+			"maxOpsBatch":              maxOpsBatch,
+			"maxOpsBodyBytes":          maxOpsBodyBytes,
+			"maxRangeLimit":            maxRangeLimit,
+			"maxCursorLimit":           maxCursorLimit,
+			"maxEditThumbnailBytes":    maxEditThumbnailBytes,
+			"maxAuxChannelBytes":       MaxAuxChannelBytes,
+			"maxArtifactBytes":         MaxDenoisedArtifactBytes,
+			"maxDenoisedArtifactBytes": MaxDenoisedArtifactBytes,
+			"maxMaskArtifactBytes":     MaxMaskArtifactBytes,
+			"maxCubeBlobBytes":         MaxCubeBlobBytes,
+			"maxRenderBytes":           maxRenderBytes,
+			"maxImportBatch":           maxImportBatch,
+			"maxExportBatch":           maxExportBatch,
+			"maxInferenceBatch":        maxInferenceBatch,
 		},
 		"library": lib,
 	})

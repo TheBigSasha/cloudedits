@@ -26,6 +26,8 @@ func TestSetupPersistsImportExportAndCommandFlags(t *testing.T) {
 		"--export-dir", exports,
 		"--export-command", "node",
 		"--export-command", "/opt/runner.mjs",
+		"--inference-command", "python3",
+		"--inference-command", "/opt/infer.py",
 		"--json",
 	})
 	if code != exitOK {
@@ -44,6 +46,9 @@ func TestSetupPersistsImportExportAndCommandFlags(t *testing.T) {
 	}
 	if len(cfg.ExportCommand) != 2 || cfg.ExportCommand[0] != "node" || cfg.ExportCommand[1] != "/opt/runner.mjs" {
 		t.Fatalf("ExportCommand = %v, want [node /opt/runner.mjs]", cfg.ExportCommand)
+	}
+	if len(cfg.InferenceCommand) != 2 || cfg.InferenceCommand[0] != "python3" || cfg.InferenceCommand[1] != "/opt/infer.py" {
+		t.Fatalf("InferenceCommand = %v, want [python3 /opt/infer.py]", cfg.InferenceCommand)
 	}
 	// Separate importDir was automatically added to library folders so imports are indexed.
 	if len(cfg.Folders) != 2 {

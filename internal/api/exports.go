@@ -44,10 +44,11 @@ const (
 )
 
 type exportProbeResult struct {
-	Available bool     `json:"available"`
-	Adapter   string   `json:"adapter,omitempty"`
-	Backend   string   `json:"backend,omitempty"`
-	Formats   []string `json:"formats"`
+	Available bool                  `json:"available"`
+	Adapter   string                `json:"adapter,omitempty"`
+	Backend   string                `json:"backend,omitempty"`
+	Formats   []string              `json:"formats"`
+	Inference *inferenceProbeResult `json:"inference,omitempty"`
 }
 
 type exportProbeState struct {
@@ -548,10 +549,10 @@ func (s *Server) ActiveExportCount() int {
 	return s.exports.activeCount()
 }
 
-// IsIdleForUpdate reports whether no batch exports or media streams are
-// currently active, so an automatic update can safely apply and restart.
+// IsIdleForUpdate reports whether no batch exports, inference jobs, or media
+// streams are currently active, so an automatic update can safely apply and restart.
 func (s *Server) IsIdleForUpdate() bool {
-	return s.ActiveExportCount() == 0 && s.activeStreams.Load() == 0
+	return s.ActiveExportCount() == 0 && s.ActiveInferenceCount() == 0 && s.activeStreams.Load() == 0
 }
 
 func (s *Server) resolveExportBaseDir() string {

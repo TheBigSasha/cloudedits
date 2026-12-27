@@ -26,7 +26,7 @@ type openAPIDoc struct {
 
 var (
 	reYAMLPath     = regexp.MustCompile(`^  (/[^:]*):\s*$`)
-	reYAMLMethod   = regexp.MustCompile(`^    (get|post|put|delete):\s*$`)
+	reYAMLMethod   = regexp.MustCompile(`^    (get|head|post|put|delete):\s*$`)
 	reYAMLStatus   = regexp.MustCompile(`^        "(\d{3})":\s*$`)
 	reYAMLSchema   = regexp.MustCompile(`^    ([A-Za-z]+):\s*$`)
 	reYAMLRequired = regexp.MustCompile(`^      required: \[(.*)\]\s*$`)
@@ -121,13 +121,15 @@ func TestLiveResponsesMatchOpenAPI(t *testing.T) {
 
 	for _, key := range sortedKeys(doc.ops) {
 		method, path, _ := strings.Cut(key, " ")
-		if method != http.MethodGet {
+		if method != http.MethodGet && method != http.MethodHead {
 			continue
 		}
 		target := strings.NewReplacer(
 			"{id}", assetID,
 			"{variantId}", "no-such-variant",
 			"{channel}", "depth",
+			"{artifact}", "depth.png",
+			"{sha256}", "0000000000000000000000000000000000000000000000000000000000000000",
 			"{presetId}", "no-such-preset",
 			"{importId}", "no-such-import",
 			"{jobId}", "no-such-job",

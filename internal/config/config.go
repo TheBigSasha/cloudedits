@@ -73,6 +73,10 @@ type Config struct {
 	// ExportCommand is the external renderer argv for server-side batch
 	// export (see docs/EXPORT_RUNNER.md). Empty disables server export.
 	ExportCommand []string `json:"exportCommand,omitempty"`
+	// InferenceCommand is the external CLI runner argv for cloud depth and
+	// denoise inference jobs (see docs/INFERENCE_RUNNER.md). Empty disables
+	// dedicated inference unless ExportCommand advertises inference in --probe.
+	InferenceCommand []string `json:"inferenceCommand,omitempty"`
 	// AutoUpdate controls whether `cloudedits serve` automatically checks for
 	// and applies signed/verified GitHub Releases in the background while
 	// preserving all local state. Nil defaults to true.

@@ -181,9 +181,9 @@ func IsAuxChannelName(name string) bool {
 
 // IsSupportedFile returns true if filename has a supported image or RAW
 // extension and is not an excluded AppleDouble/hidden file, an edited-preview
-// artifact, or an auxiliary channel sidecar.
+// artifact, an auxiliary channel sidecar, or a derived photo artifact.
 func IsSupportedFile(name string) bool {
-	if ShouldSkipName(name) || IsEditThumbnailName(name) || IsAuxChannelName(name) {
+	if ShouldSkipName(name) || IsEditThumbnailName(name) || IsAuxChannelName(name) || IsPhotoArtifactName(name) {
 		return false
 	}
 	ext := strings.ToLower(filepath.Ext(name))

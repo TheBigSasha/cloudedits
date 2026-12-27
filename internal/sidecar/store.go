@@ -369,7 +369,7 @@ func EditThumbnailStamps(sidecarRoot string) map[string]int64 {
 		if d.IsDir() {
 			if p != sidecarRoot && filepath.Dir(p) == sidecarRoot {
 				switch d.Name() {
-				case ".tmp", ".quarantine", "renders":
+				case ".tmp", ".quarantine", "renders", "blobs", "exports", "presets", "inference":
 					return filepath.SkipDir
 				}
 			}

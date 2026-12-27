@@ -856,6 +856,244 @@ components:
           format: date-time
         etag:
           type: string
+    PhotoArtifactEntry:
+      type: object
+      required: [key, family, contentType, bytes, etag, updatedAt, url]
+      properties:
+        key:
+          type: string
+        family:
+          type: string
+          enum: [depth, denoised, edit_thumbnail, mask]
+        maskId:
+          type: string
+        contentType:
+          type: string
+        bytes:
+          type: integer
+        etag:
+          type: string
+        updatedAt:
+          type: string
+          format: date-time
+        url:
+          type: string
+        colocated:
+          type: boolean
+    PhotoArtifactListResponse:
+      type: object
+      required: [assetId, artifacts]
+      properties:
+        assetId:
+          type: string
+        artifacts:
+          type: array
+          items:
+            $ref: "#/components/schemas/PhotoArtifactEntry"
+    PhotoArtifactUploadResponse:
+      type: object
+      required: [ok, assetId, artifact, family, bytes, contentType, etag, updatedAt, url]
+      properties:
+        ok:
+          type: boolean
+        assetId:
+          type: string
+        artifact:
+          type: string
+        family:
+          type: string
+        maskId:
+          type: string
+        bytes:
+          type: integer
+        contentType:
+          type: string
+        etag:
+          type: string
+        updatedAt:
+          type: string
+          format: date-time
+        url:
+          type: string
+    PhotoArtifactDeleteResponse:
+      type: object
+      required: [ok, assetId, artifact, deleted]
+      properties:
+        ok:
+          type: boolean
+        assetId:
+          type: string
+        artifact:
+          type: string
+        deleted:
+          type: boolean
+    CubeBlobEntry:
+      type: object
+      required: [sha256, bytes, contentType, etag, updatedAt, url]
+      properties:
+        sha256:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+        bytes:
+          type: integer
+        contentType:
+          type: string
+        etag:
+          type: string
+        updatedAt:
+          type: string
+          format: date-time
+        url:
+          type: string
+    CubeBlobListResponse:
+      type: object
+      required: [blobs]
+      properties:
+        blobs:
+          type: array
+          items:
+            $ref: "#/components/schemas/CubeBlobEntry"
+    CubeBlobUploadResponse:
+      type: object
+      required: [ok, sha256, bytes, contentType, etag, created, updatedAt, url]
+      properties:
+        ok:
+          type: boolean
+        sha256:
+          type: string
+        bytes:
+          type: integer
+        contentType:
+          type: string
+        etag:
+          type: string
+        created:
+          type: boolean
+        updatedAt:
+          type: string
+          format: date-time
+        url:
+          type: string
+    CubeBlobDeleteResponse:
+      type: object
+      required: [ok, sha256, deleted]
+      properties:
+        ok:
+          type: boolean
+        sha256:
+          type: string
+        deleted:
+          type: boolean
+    InferenceJobRequest:
+      type: object
+      properties:
+        assetId:
+          type: string
+        assets:
+          type: array
+          minItems: 1
+          maxItems: 200
+          items:
+            type: object
+            required: [id]
+            properties:
+              id:
+                type: string
+        options:
+          type: object
+          properties:
+            model:
+              type: string
+            format:
+              type: string
+            maxEdge:
+              type: integer
+              minimum: 1
+            strength:
+              type: number
+              minimum: 0
+              maximum: 100
+    InferenceItemStatus:
+      type: object
+      required: [index, id, status]
+      properties:
+        index:
+          type: integer
+        id:
+          type: string
+        assetId:
+          type: string
+        status:
+          type: string
+          enum: [queued, running, done, failed]
+        artifactKey:
+          type: string
+        artifactUrl:
+          type: string
+        resultUrl:
+          type: string
+        contentType:
+          type: string
+        bytes:
+          type: integer
+        etag:
+          type: string
+        megapixels:
+          type: number
+        error:
+          type: string
+    InferenceJobStatus:
+      type: object
+      required: [jobId, task, status, total, completed, failed, bytesWritten, throughput, createdAt]
+      properties:
+        jobId:
+          type: string
+        task:
+          type: string
+          enum: [depth, denoise]
+        status:
+          type: string
+          enum: [queued, running, completed, failed, cancelled]
+        total:
+          type: integer
+        completed:
+          type: integer
+        failed:
+          type: integer
+        bytesWritten:
+          type: integer
+        megapixelsWritten:
+          type: number
+        throughput:
+          type: object
+          required: [bytesPerSec, itemsPerSec, imagesPerSec, megapixelsPerSec]
+          properties:
+            bytesPerSec:
+              type: number
+            itemsPerSec:
+              type: number
+            imagesPerSec:
+              type: number
+            megapixelsPerSec:
+              type: number
+        options:
+          type: object
+          additionalProperties: true
+        createdAt:
+          type: string
+          format: date-time
+        startedAt:
+          type: string
+          format: date-time
+        finishedAt:
+          type: string
+          format: date-time
+        error:
+          type: string
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/InferenceItemStatus"
 paths:
   /:
     get:
@@ -1396,6 +1634,145 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /assets/{id}/artifacts:
+    get:
+      summary: List typed per-photo artifacts stored for an asset
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Stored photo artifacts
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PhotoArtifactListResponse"
+        "404":
+          description: Asset not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /assets/{id}/artifacts/{artifact}:
+    head:
+      summary: Check existence and headers of a typed per-photo artifact
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: artifact
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Artifact exists (headers only)
+        "304":
+          description: Not Modified (If-None-Match matched ETag)
+        "400":
+          description: Invalid or unsupported photo artifact key
+        "404":
+          description: Asset or photo artifact not found
+    get:
+      summary: Download a typed per-photo artifact (depth, denoised DNG/EXR, edit thumbnail, or mask)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: artifact
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Raw photo artifact bytes
+        "206":
+          description: Partial photo artifact bytes (Range request)
+        "304":
+          description: Not Modified (If-None-Match matched ETag)
+        "400":
+          description: Invalid or unsupported photo artifact key
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Asset or photo artifact not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    put:
+      summary: Atomically persist a typed per-photo artifact under .hdrtoys/ (never modifies originals)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: artifact
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Photo artifact persisted atomically
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PhotoArtifactUploadResponse"
+        "400":
+          description: Invalid or unsupported photo artifact key
+        "404":
+          description: Asset not found
+        "413":
+          description: Payload exceeds artifact size limit
+        "415":
+          description: Payload magic bytes do not match requested artifact type
+    delete:
+      summary: Delete a disposable per-photo artifact under .hdrtoys/ (never touches originals)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: artifact
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Artifact deletion completed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PhotoArtifactDeleteResponse"
+        "400":
+          description: Invalid or unsupported photo artifact key
+        "404":
+          description: Asset not found
   /assets/{id}/renders:
     get:
       summary: List uploaded rendered exports
@@ -1853,3 +2230,267 @@ paths:
           description: Preset not found
         "412":
           description: Precondition failed (If-Match ETag mismatch)
+  /blobs/cube:
+    get:
+      summary: List stored content-addressed .cube LUT blobs
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Stored .cube blobs
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CubeBlobListResponse"
+    post:
+      summary: Upload a .cube LUT blob (server computes SHA-256 content address)
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Content-addressed .cube blob persisted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CubeBlobUploadResponse"
+        "400":
+          description: Invalid X-Content-SHA256 header
+        "413":
+          description: Payload exceeds limits.maxCubeBlobBytes
+        "415":
+          description: Payload is not a valid .cube LUT
+        "422":
+          description: X-Content-SHA256 mismatch
+  /blobs/cube/{sha256}:
+    head:
+      summary: Check existence of a content-addressed .cube LUT blob
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: sha256
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: "^[0-9a-f]{64}$"
+      responses:
+        "200":
+          description: Blob exists (headers only)
+        "304":
+          description: Not Modified
+        "400":
+          description: Invalid SHA-256 digest
+        "404":
+          description: Blob not found
+    get:
+      summary: Download a content-addressed .cube LUT blob
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: sha256
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: "^[0-9a-f]{64}$"
+      responses:
+        "200":
+          description: Raw .cube LUT text
+        "304":
+          description: Not Modified
+        "400":
+          description: Invalid SHA-256 digest
+        "404":
+          description: Blob not found
+    put:
+      summary: Upload a content-addressed .cube LUT blob verifying SHA-256 match
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: sha256
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: "^[0-9a-f]{64}$"
+      responses:
+        "200":
+          description: Content-addressed .cube blob persisted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CubeBlobUploadResponse"
+        "400":
+          description: Invalid SHA-256 digest
+        "413":
+          description: Payload exceeds limits.maxCubeBlobBytes
+        "415":
+          description: Payload is not a valid .cube LUT
+        "422":
+          description: Content SHA-256 does not match path digest
+    delete:
+      summary: Delete a content-addressed .cube LUT blob under .hdrtoys/blobs/cube/
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: sha256
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: "^[0-9a-f]{64}$"
+      responses:
+        "200":
+          description: Deletion completed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CubeBlobDeleteResponse"
+        "400":
+          description: Invalid SHA-256 digest
+  /inference/depth:
+    post:
+      summary: Enqueue an asynchronous cloud depth inference job
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/InferenceJobRequest"
+      responses:
+        "202":
+          description: Depth inference job queued
+        "400":
+          description: Invalid request payload, model, or format
+        "404":
+          description: Asset not found
+        "409":
+          description: Inference runner unconfigured, probe failed, or depth task unavailable
+  /inference/denoise:
+    post:
+      summary: Enqueue an asynchronous cloud neural denoise inference job
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/InferenceJobRequest"
+      responses:
+        "202":
+          description: Denoise inference job queued
+        "400":
+          description: Invalid request payload, model, format, or strength
+        "404":
+          description: Asset not found
+        "409":
+          description: Inference runner unconfigured, probe failed, or denoise task unavailable
+  /inference/jobs:
+    get:
+      summary: List cloud inference jobs (optionally filtered by task and/or assetId)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: task
+          in: query
+          schema:
+            type: string
+            enum: [depth, denoise]
+        - name: assetId
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Inference jobs, newest first
+        "400":
+          description: Invalid task filter
+  /inference/jobs/{jobId}:
+    get:
+      summary: Get cloud inference job status, throughput, and per-item results
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: jobId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Inference job status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InferenceJobStatus"
+        "404":
+          description: Inference job not found
+    delete:
+      summary: Cancel a queued or running cloud inference job
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: jobId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Cancelled inference job status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InferenceJobStatus"
+        "404":
+          description: Inference job not found
+  /inference/jobs/{jobId}/events:
+    get:
+      summary: Subscribe to Server-Sent Events (progress and done) for a cloud inference job
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: jobId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: SSE event stream (progress, done)
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        "404":
+          description: Inference job not found
+  /inference/jobs/{jobId}/items/{index}/result:
+    get:
+      summary: Download the committed photo artifact output for a completed inference job item
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: jobId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: index
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Committed artifact bytes
+        "206":
+          description: Partial artifact bytes
+        "304":
+          description: Not Modified
+        "400":
+          description: Invalid item index
+        "404":
+          description: Inference job, item, or committed output artifact not found

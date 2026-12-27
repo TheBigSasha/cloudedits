@@ -37,7 +37,7 @@ type sloDocEntry struct {
 
 // reSLORow parses rows from docs/SLOS.md tables:
 // | `GET /capabilities` | ... | 2 ms | 0.12 ms | **2 ms** |
-var reSLORow = regexp.MustCompile(`^\|\s*` + "`" + `((?:GET|POST|PUT|DELETE)\s+/[^` + "`" + `]*)` + "`" + `\s*\|[^|]+\|\s*([0-9]+)\s*ms\s*\|\s*([0-9]+(?:\.[0-9]+)?)\s*ms\s*\|\s*\*\*([0-9]+)\s*ms\*\*\s*\|`)
+var reSLORow = regexp.MustCompile(`^\|\s*` + "`" + `((?:GET|HEAD|POST|PUT|DELETE)\s+/[^` + "`" + `]*)` + "`" + `\s*\|[^|]+\|\s*([0-9]+)\s*ms\s*\|\s*([0-9]+(?:\.[0-9]+)?)\s*ms\s*\|\s*\*\*([0-9]+)\s*ms\*\*\s*\|`)
 
 func loadSLODoc(t *testing.T) map[string]sloDocEntry {
 	t.Helper()
@@ -106,24 +106,71 @@ exit 2
 	return []string{script}
 }
 
+func writeSLOMockInferenceRunner(t *testing.T) []string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	dir := t.TempDir()
+	script := filepath.Join(dir, "mock-inference.sh")
+	sh := `#!/bin/sh
+if [ "$1" = "--probe" ]; then
+  echo '{"available":true,"gpu":{"available":true,"adapter":"MockGPU","backend":"metal"},"tasks":{"depth":{"available":true,"models":["depth-v2"],"defaultModel":"depth-v2","outputFormats":["png","jpg"],"defaultFormat":"png"},"denoise":{"available":true,"models":["scunet"],"defaultModel":"scunet","outputFormats":["exr","dng"],"defaultFormat":"exr"}}}'
+  exit 0
+fi
+if [ "$1" = "--job" ]; then
+  python3 - "$2" <<'PY'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    m = json.load(f)
+for a in m["assets"]:
+    p = a["outputPath"]
+    key = a["artifactKey"]
+    if key.endswith(".png"):
+        data = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+    elif key.endswith(".jpg"):
+        data = b"\xff\xd8\xff\xe0\x00\x06JFIF\xff\xd9"
+    elif key.endswith(".exr"):
+        data = b"\x76\x2f\x31\x01\x02\x00\x00\x00"
+    else:
+        data = b"II*\x00\x08\x00\x00\x00"
+    with open(p, "wb") as out:
+        out.write(data)
+    print(json.dumps({"event": "item_done", "index": a["index"]}), flush=True)
+print(json.dumps({"event": "finished"}), flush=True)
+PY
+  exit 0
+fi
+exit 2
+`
+	if err := os.WriteFile(script, []byte(sh), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return []string{script}
+}
+
 type sloHarness struct {
-	srv            *Server
-	pinSrv         *Server
-	idx            *index.Index
-	assetID        string
-	assetIDs       []string
-	variantID      string
-	handoffID      string
-	importID       string
-	presetID       string
-	exportJobID    string
-	exportEnabled  bool
-	thumbPayload   []byte
-	auxPayload     []byte
-	renderPayload  []byte
-	opCounter      int
-	importCounter  int
-	variantCounter int
+	srv              *Server
+	pinSrv           *Server
+	idx              *index.Index
+	assetID          string
+	assetIDs         []string
+	variantID        string
+	handoffID        string
+	importID         string
+	presetID         string
+	exportJobID      string
+	exportEnabled    bool
+	inferenceJobID   string
+	inferenceEnabled bool
+	cubeSHA256       string
+	cubePayload      []byte
+	thumbPayload     []byte
+	auxPayload       []byte
+	renderPayload    []byte
+	opCounter        int
+	importCounter    int
+	variantCounter   int
 }
 
 func newSLOHarness(t *testing.T, assetCount int) *sloHarness {
@@ -170,15 +217,17 @@ func newSLOHarness(t *testing.T, assetCount int) *sloHarness {
 	}
 
 	exportCmd := writeSLOMockExportRunner(t)
+	inferenceCmd := writeSLOMockInferenceRunner(t)
 	srv, err := New(Options{
 		LibraryID:   "slo-lib",
 		LibraryName: "SLO Library",
 		Index:       idx,
 		Thumbs:      thumb.NewService(cacheDir, 2),
 		Storage: StorageOptions{
-			ImportDir:     importDir,
-			ExportDir:     exportDir,
-			ExportCommand: exportCmd,
+			ImportDir:        importDir,
+			ExportDir:        exportDir,
+			ExportCommand:    exportCmd,
+			InferenceCommand: inferenceCmd,
 		},
 	})
 	if err != nil {
@@ -197,16 +246,21 @@ func newSLOHarness(t *testing.T, assetCount int) *sloHarness {
 		ids[i] = a.ID
 	}
 
+	cubePayload := []byte("TITLE \"SLO LUT\"\nLUT_3D_SIZE 2\n0.0 0.0 0.0\n1.0 0.0 0.0\n0.0 1.0 0.0\n1.0 1.0 0.0\n0.0 0.0 1.0\n1.0 0.0 1.0\n0.0 1.0 1.0\n1.0 1.0 1.0\n")
+	cubeSum := sha256.Sum256(cubePayload)
 	h := &sloHarness{
-		srv:           srv,
-		pinSrv:        pinSrv,
-		idx:           idx,
-		assetID:       ids[0],
-		assetIDs:      ids,
-		exportEnabled: len(exportCmd) > 0,
-		thumbPayload:  sampleJPEG(t, 16, 16, color.RGBA{R: 120, G: 90, B: 60, A: 255}),
-		auxPayload:    samplePNG(t, 16, 16, color.RGBA{R: 20, G: 40, B: 60, A: 255}),
-		renderPayload: sampleJPEG(t, 32, 32, color.RGBA{R: 180, G: 120, B: 40, A: 255}),
+		srv:              srv,
+		pinSrv:           pinSrv,
+		idx:              idx,
+		assetID:          ids[0],
+		assetIDs:         ids,
+		exportEnabled:    len(exportCmd) > 0,
+		inferenceEnabled: len(inferenceCmd) > 0,
+		cubeSHA256:       hex.EncodeToString(cubeSum[:]),
+		cubePayload:      cubePayload,
+		thumbPayload:     sampleJPEG(t, 16, 16, color.RGBA{R: 120, G: 90, B: 60, A: 255}),
+		auxPayload:       samplePNG(t, 16, 16, color.RGBA{R: 20, G: 40, B: 60, A: 255}),
+		renderPayload:    sampleJPEG(t, 32, 32, color.RGBA{R: 180, G: 120, B: 40, A: 255}),
 	}
 
 	// Seed recipe, variant, edit-thumbnail, aux channel, render, handoff, preset, import session, and export job.
@@ -250,6 +304,9 @@ func (h *sloHarness) seedFixtures(t *testing.T) {
 	}
 	if rec := h.do(h.srv, http.MethodPut, "/assets/"+h.assetID+"/aux/depth", h.auxPayload, map[string]string{"Content-Type": "image/png"}); rec.Code != http.StatusOK {
 		t.Fatalf("seed aux: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := h.do(h.srv, http.MethodPut, "/blobs/cube/"+h.cubeSHA256, h.cubePayload, map[string]string{"Content-Type": "text/plain"}); rec.Code != http.StatusOK {
+		t.Fatalf("seed cube blob: %d %s", rec.Code, rec.Body.String())
 	}
 	if rec := h.do(h.srv, http.MethodPost, "/assets/"+h.assetID+"/renders", h.renderPayload, map[string]string{"Content-Type": "image/jpeg", "X-HDRToys-Filename": "seed.jpg"}); rec.Code != http.StatusOK {
 		t.Fatalf("seed render: %d %s", rec.Code, rec.Body.String())
@@ -317,6 +374,36 @@ func (h *sloHarness) seedFixtures(t *testing.T) {
 		}
 		if job.Status != "completed" {
 			t.Fatalf("seed export job did not complete (status=%q)", job.Status)
+		}
+	}
+
+	// Seed a completed inference job if mock runner is available.
+	if h.inferenceEnabled {
+		infReq, _ := json.Marshal(map[string]any{
+			"assetId": h.assetID,
+			"options": map[string]any{"format": "png"},
+		})
+		infRec := h.do(h.srv, http.MethodPost, "/inference/depth", infReq, map[string]string{"Content-Type": "application/json"})
+		if infRec.Code != http.StatusAccepted {
+			t.Fatalf("seed inference: %d %s", infRec.Code, infRec.Body.String())
+		}
+		var job struct {
+			JobID  string `json:"jobId"`
+			Status string `json:"status"`
+		}
+		_ = json.Unmarshal(infRec.Body.Bytes(), &job)
+		h.inferenceJobID = job.JobID
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			poll := h.do(h.srv, http.MethodGet, "/inference/jobs/"+h.inferenceJobID, nil, nil)
+			_ = json.Unmarshal(poll.Body.Bytes(), &job)
+			if job.Status == "completed" {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if job.Status != "completed" {
+			t.Fatalf("seed inference job did not complete (status=%q)", job.Status)
 		}
 	}
 }
@@ -398,6 +485,21 @@ func (h *sloHarness) probeRoute(t *testing.T, key string, iter int) (time.Durati
 	case "DELETE /assets/{id}/aux/{channel}":
 		_ = h.do(h.srv, http.MethodPut, "/assets/"+h.assetID+"/aux/depth", h.auxPayload, map[string]string{"Content-Type": "image/png"})
 		method, target = http.MethodDelete, "/assets/"+h.assetID+"/aux/depth"
+	case "GET /assets/{id}/artifacts":
+		method, target = http.MethodGet, "/assets/"+h.assetID+"/artifacts"
+	case "HEAD /assets/{id}/artifacts/{artifact}":
+		_ = h.do(h.srv, http.MethodPut, "/assets/"+h.assetID+"/artifacts/depth.png", h.auxPayload, map[string]string{"Content-Type": "image/png"})
+		method, target = http.MethodHead, "/assets/"+h.assetID+"/artifacts/depth.png"
+	case "GET /assets/{id}/artifacts/{artifact}":
+		_ = h.do(h.srv, http.MethodPut, "/assets/"+h.assetID+"/artifacts/depth.png", h.auxPayload, map[string]string{"Content-Type": "image/png"})
+		method, target = http.MethodGet, "/assets/"+h.assetID+"/artifacts/depth.png"
+	case "PUT /assets/{id}/artifacts/{artifact}":
+		method, target = http.MethodPut, "/assets/"+h.assetID+"/artifacts/mask.slo.png"
+		body = h.auxPayload
+		headers = map[string]string{"Content-Type": "image/png"}
+	case "DELETE /assets/{id}/artifacts/{artifact}":
+		_ = h.do(h.srv, http.MethodPut, "/assets/"+h.assetID+"/artifacts/mask.del.png", h.auxPayload, map[string]string{"Content-Type": "image/png"})
+		method, target = http.MethodDelete, "/assets/"+h.assetID+"/artifacts/mask.del.png"
 	case "POST /assets/{id}/renders":
 		method, target = http.MethodPost, "/assets/"+h.assetID+"/renders"
 		body = h.renderPayload
@@ -510,6 +612,54 @@ func (h *sloHarness) probeRoute(t *testing.T, key string, iter int) (time.Durati
 		pid := fmt.Sprintf("p_del_%d", iter)
 		_ = h.do(h.srv, http.MethodPut, "/presets/"+pid, []byte(`{"name":"Del","recipe":{}}`), map[string]string{"Content-Type": "application/json"})
 		method, target = http.MethodDelete, "/presets/"+pid
+	case "GET /blobs/cube":
+		method, target = http.MethodGet, "/blobs/cube"
+	case "POST /blobs/cube":
+		method, target = http.MethodPost, "/blobs/cube"
+		body = h.cubePayload
+		headers = map[string]string{"Content-Type": "text/plain"}
+	case "HEAD /blobs/cube/{sha256}":
+		method, target = http.MethodHead, "/blobs/cube/"+h.cubeSHA256
+	case "GET /blobs/cube/{sha256}":
+		method, target = http.MethodGet, "/blobs/cube/"+h.cubeSHA256
+	case "PUT /blobs/cube/{sha256}":
+		method, target = http.MethodPut, "/blobs/cube/"+h.cubeSHA256
+		body = h.cubePayload
+		headers = map[string]string{"Content-Type": "text/plain"}
+	case "DELETE /blobs/cube/{sha256}":
+		delPayload := []byte(fmt.Sprintf("TITLE \"Del %d\"\nLUT_3D_SIZE 2\n0.0 0.0 0.0\n1.0 1.0 1.0\n", iter))
+		delSum := sha256.Sum256(delPayload)
+		delHex := hex.EncodeToString(delSum[:])
+		_ = h.do(h.srv, http.MethodPut, "/blobs/cube/"+delHex, delPayload, map[string]string{"Content-Type": "text/plain"})
+		method, target = http.MethodDelete, "/blobs/cube/"+delHex
+	case "POST /inference/depth":
+		method, target = http.MethodPost, "/inference/depth"
+		body, _ = json.Marshal(map[string]any{"assetId": h.assetID, "options": map[string]any{"format": "png"}})
+		headers = map[string]string{"Content-Type": "application/json"}
+	case "POST /inference/denoise":
+		method, target = http.MethodPost, "/inference/denoise"
+		body, _ = json.Marshal(map[string]any{"assetId": h.assetID, "options": map[string]any{"format": "exr"}})
+		headers = map[string]string{"Content-Type": "application/json"}
+	case "GET /inference/jobs":
+		method, target = http.MethodGet, "/inference/jobs?assetId="+h.assetID
+	case "GET /inference/jobs/{jobId}":
+		method, target = http.MethodGet, "/inference/jobs/"+h.inferenceJobID
+	case "DELETE /inference/jobs/{jobId}":
+		jobID := h.inferenceJobID
+		if h.inferenceEnabled {
+			reqBody, _ := json.Marshal(map[string]any{"assetId": h.assetID})
+			rec := h.do(h.srv, http.MethodPost, "/inference/depth", reqBody, map[string]string{"Content-Type": "application/json"})
+			var job struct {
+				JobID string `json:"jobId"`
+			}
+			_ = json.Unmarshal(rec.Body.Bytes(), &job)
+			jobID = job.JobID
+		}
+		method, target = http.MethodDelete, "/inference/jobs/"+jobID
+	case "GET /inference/jobs/{jobId}/events":
+		method, target = http.MethodGet, "/inference/jobs/"+h.inferenceJobID+"/events"
+	case "GET /inference/jobs/{jobId}/items/{index}/result":
+		method, target = http.MethodGet, "/inference/jobs/"+h.inferenceJobID+"/items/0/result"
 	case "POST /__dev/fault":
 		method, target = http.MethodPost, "/__dev/fault"
 		body = []byte(`{}`)
@@ -600,11 +750,14 @@ func TestEveryEndpointSLODocumentedAndWithinBudget(t *testing.T) {
 		if !h.exportEnabled && strings.Contains(key, "/exports") {
 			continue
 		}
+		if !h.inferenceEnabled && strings.Contains(key, "/inference") {
+			continue
+		}
 		iters := 20
 		switch key {
 		case "POST /__dev/reset":
 			iters = 3
-		case "POST /auth/session", "POST /exports/batch":
+		case "POST /auth/session", "POST /exports/batch", "POST /inference/depth", "POST /inference/denoise":
 			iters = 8
 		}
 		// Warmup once.

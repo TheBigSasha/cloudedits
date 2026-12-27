@@ -22,7 +22,7 @@ Each endpoint's SLO is derived in two steps:
 - Any route's `SLOBudgetMs` exceeds its **First-Principles Bound**.
 - Any route's live measured p95 on a seeded 250-asset EXIF library exceeds `SLOBudgetMs`.
 
-## Core API Endpoints (42 Routes)
+## Core API Endpoints (60 Routes)
 
 | Endpoint | Physical I/O Model | First-Principles Bound | Measured Current p95 | Effective Ratcheted SLO |
 |---|---|---|---|---|
@@ -47,6 +47,11 @@ Each endpoint's SLO is derived in two steps:
 | `GET /assets/{id}/aux/{channel}` | SQLite PK lookup + single auxiliary sidecar file read + ETag | 10 ms | 0.15 ms | **4 ms** |
 | `PUT /assets/{id}/aux/{channel}` | SQLite PK lookup + magic sniff + atomic temp/fsync/rename (<= 16 MiB) | 40 ms | 11.50 ms | **30 ms** |
 | `DELETE /assets/{id}/aux/{channel}` | SQLite PK lookup + per-channel lock + `unlink` + dir sync | 25 ms | 9.16 ms | **20 ms** |
+| `GET /assets/{id}/artifacts` | SQLite PK lookup + asset sidecar dir `readdir` + small artifact header check | 12 ms | 0.50 ms | **6 ms** |
+| `HEAD /assets/{id}/artifacts/{artifact}` | SQLite PK lookup + `os.Root` stat + magic check + ETag | 10 ms | 0.20 ms | **4 ms** |
+| `GET /assets/{id}/artifacts/{artifact}` | SQLite PK lookup + `os.Root` open + `http.ServeContent` (Range/ETag) | 10 ms | 0.25 ms | **4 ms** |
+| `PUT /assets/{id}/artifacts/{artifact}` | SQLite PK lookup + streaming magic check + atomic temp/fsync/rename | 40 ms | 11.50 ms | **30 ms** |
+| `DELETE /assets/{id}/artifacts/{artifact}` | SQLite PK lookup + per-artifact lock + `unlink` + dir sync | 25 ms | 9.16 ms | **20 ms** |
 | `POST /assets/{id}/renders` | SQLite PK lookup + atomic render file write/fsync + sidecar manifest update | 50 ms | 15.58 ms | **35 ms** |
 | `GET /assets/{id}/renders` | SQLite PK lookup + renders directory `readdir` + metadata read | 10 ms | 0.47 ms | **5 ms** |
 | `POST /ops` | Coalesced per-asset atomic `.edits` temp/fsync/rename + single SQLite WAL tx | 40 ms | 20.36 ms | **35 ms** |
@@ -68,6 +73,19 @@ Each endpoint's SLO is derived in two steps:
 | `GET /presets/{presetId}` | Single small JSON preset file read + ETag | 6 ms | 0.04 ms | **3 ms** |
 | `PUT /presets/{presetId}` | Atomic preset JSON temp/fsync/rename + SQLite library change-feed journal | 35 ms | 11.63 ms | **30 ms** |
 | `DELETE /presets/{presetId}` | Preset file `unlink` + SQLite library change-feed journal | 25 ms | 5.82 ms | **20 ms** |
+| `GET /blobs/cube` | Content-addressed `.cube` directory `readdir` + stat | 10 ms | 0.18 ms | **4 ms** |
+| `POST /blobs/cube` | Streaming SHA-256 + `.cube` syntax check + atomic temp/fsync/rename | 40 ms | 10.50 ms | **30 ms** |
+| `HEAD /blobs/cube/{sha256}` | Single `os.Root` `.cube` read/verify + immutable ETag | 10 ms | 0.12 ms | **4 ms** |
+| `GET /blobs/cube/{sha256}` | Single `os.Root` `.cube` read/verify + immutable ETag | 10 ms | 0.15 ms | **4 ms** |
+| `PUT /blobs/cube/{sha256}` | Digest check + `.cube` syntax check + atomic temp/fsync/rename | 40 ms | 10.50 ms | **30 ms** |
+| `DELETE /blobs/cube/{sha256}` | Single `os.Root` `.cube` `unlink` + dir sync | 25 ms | 6.00 ms | **20 ms** |
+| `POST /inference/depth` | Asset PK lookup + JSON job manifest write + SQLite WAL persist + async worker spawn | 20 ms | 2.00 ms | **10 ms** |
+| `POST /inference/denoise` | Asset PK lookup + JSON job manifest write + SQLite WAL persist + async worker spawn | 20 ms | 2.00 ms | **10 ms** |
+| `GET /inference/jobs` | In-memory snapshot (or indexed SQLite lookup when `?assetId=` is set) | 6 ms | 0.20 ms | **3 ms** |
+| `GET /inference/jobs/{jobId}` | In-memory job state snapshot under lock; zero disk I/O | 2 ms | 0.02 ms | **2 ms** |
+| `DELETE /inference/jobs/{jobId}` | In-memory cancel signal + state update; zero disk I/O | 5 ms | 0.03 ms | **3 ms** |
+| `GET /inference/jobs/{jobId}/events` | SSE initial snapshot flush (TTFB); zero disk I/O | 5 ms | 0.15 ms | **3 ms** |
+| `GET /inference/jobs/{jobId}/items/{index}/result` | Direct `http.ServeContent` streaming of committed photo artifact (TTFB) | 10 ms | 0.25 ms | **4 ms** |
 
 ## Dev-Only Test Endpoints (`-tags dev_apis`, Loopback Only)
 

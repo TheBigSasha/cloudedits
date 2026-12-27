@@ -13,7 +13,10 @@
     ├── DCIM/
     │   ├── IMG_0001.ARW.edits               # Canonical truth sidecar (hdrt: 1)
     │   ├── IMG_0001.ARW.edit_thumbnail.jpg  # Disposable edited preview JPEG (UltraHDR when HDR)
-    │   └── IMG_0001.ARW.depth.jpg           # Auxiliary channel sidecar (.depth.jpg default, or .depth.png)
+    │   ├── IMG_0001.ARW.depth.jpg           # Auxiliary depth artifact (.depth.jpg or .depth.png)
+    │   ├── IMG_0001.ARW.denoised.exr        # Denoised artifact (.denoised.dng or .denoised.exr)
+    │   └── IMG_0001.ARW.mask.sky.png        # Optional per-photo mask artifact (.mask[.<id>].{png,jpg})
+    ├── blobs/cube/                          # Content-addressed .cube LUT blobs (<sha256>.cube)
     ├── renders/                             # Optional uploaded rendered exports
     ├── .tmp/                                # Same-filesystem atomic rename staging
     └── .quarantine/                         # Corrupt .edits files moved here instead of silently dropped
