@@ -911,10 +911,17 @@ func (s *Server) handleAssetBlob(w http.ResponseWriter, r *http.Request) {
 		s.serveOriginal(w, r, asset, src, info)
 		return
 	}
+	liveRev, revErr := index.SourceRevisionOf(src, info)
+	if revErr != nil {
+		liveRev = asset.SourceRevision
+	}
 	_ = src.Close()
 
 	editThumbPath, _ := sidecar.EditThumbnailPath(asset.SidecarRoot, asset.RelPath)
-	res, err := s.thumbs.Resolve(r.Context(), asset.AbsPath, asset.SourceRevision, editThumbPath, tier)
+	if editThumbPath != "" && !s.idx.Sidecars().IsEditThumbnailFresh(asset.SidecarRoot, asset.RelPath, liveRev, info.ModTime()) {
+		editThumbPath = ""
+	}
+	res, err := s.thumbs.Resolve(r.Context(), asset.AbsPath, liveRev, editThumbPath, tier)
 	if errors.Is(err, thumb.ErrOverloaded) {
 		w.Header().Set("Retry-After", "1")
 		writeError(w, http.StatusTooManyRequests, "thumbnail worker pool saturated")
@@ -933,7 +940,7 @@ func (s *Server) handleAssetBlob(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("ETag", res.ETag)
-	w.Header().Set("X-HDRT-Source-Revision", asset.SourceRevision)
+	w.Header().Set("X-HDRT-Source-Revision", liveRev)
 	w.Header().Set("X-HDRT-Tier-Source", res.TierSource)
 	w.Header().Set("Cache-Control", "private, max-age=3600, stale-while-revalidate=86400")
 
@@ -1356,6 +1363,15 @@ func (s *Server) handlePutEditThumbnail(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	liveRev, _, err := liveSourceRevision(asset)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "source file missing")
+		return
+	}
+	if want := requestedSourceRevision(r); want != "" && want != liveRev {
+		writeAPIError(w, http.StatusConflict, "source-revision-mismatch", "source photo has a different revision than requested")
+		return
+	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, maxEditThumbnailBytes)
 	data, err := io.ReadAll(r.Body)
@@ -1373,18 +1389,20 @@ func (s *Server) handlePutEditThumbnail(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	if _, err := s.idx.Sidecars().WriteEditThumbnail(asset.SidecarRoot, asset.RelPath, data); err != nil {
+	if _, err := s.idx.Sidecars().WriteEditThumbnailForRevision(asset.SidecarRoot, asset.RelPath, data, liveRev); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	// The preview is stored; a journal that cannot be appended only delays
 	// other clients until the next folder scan notices the new file.
 	_ = s.idx.NoteEditThumbnail(r.Context(), asset)
+	w.Header().Set("X-HDRT-Source-Revision", liveRev)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":         true,
-		"assetId":    asset.ID,
-		"tierSource": "edit-thumbnail",
-		"sizeBytes":  len(data),
+		"ok":             true,
+		"assetId":        asset.ID,
+		"tierSource":     "edit-thumbnail",
+		"sizeBytes":      len(data),
+		"sourceRevision": liveRev,
 	})
 }
 
@@ -1422,7 +1440,20 @@ func (s *Server) handleGetAuxChannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	data, _, err := s.idx.Sidecars().ReadAuxChannel(asset.FolderRoot, asset.SidecarRoot, asset.RelPath, channel)
+	liveRev, srcInfo, err := liveSourceRevision(asset)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "source file missing")
+		return
+	}
+	if want := requestedSourceRevision(r); want != "" && want != liveRev {
+		writeAPIError(w, http.StatusConflict, "source-revision-mismatch", "source photo has a different revision than requested")
+		return
+	}
+
+	data, _, err := s.idx.Sidecars().ReadAuxChannelWithOptions(asset.FolderRoot, asset.SidecarRoot, asset.RelPath, channel, sidecar.PhotoArtifactReadOptions{
+		SourceRevision: liveRev,
+		SourceModTime:  srcInfo.ModTime(),
+	})
 	if errors.Is(err, sidecar.ErrInvalidAuxChannel) {
 		writeError(w, http.StatusBadRequest, "invalid auxiliary channel")
 		return
@@ -1446,6 +1477,7 @@ func (s *Server) handleGetAuxChannel(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("ETag", etag)
 	w.Header().Set("Cache-Control", "private, max-age=3600")
 	w.Header().Set("X-HDRT-Aux-Channel", channel)
+	w.Header().Set("X-HDRT-Source-Revision", liveRev)
 	if ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
 		w.WriteHeader(http.StatusNotModified)
 		return
@@ -1473,6 +1505,16 @@ func (s *Server) handlePutAuxChannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	liveRev, _, err := liveSourceRevision(asset)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "source file missing")
+		return
+	}
+	if want := requestedSourceRevision(r); want != "" && want != liveRev {
+		writeAPIError(w, http.StatusConflict, "source-revision-mismatch", "source photo has a different revision than requested")
+		return
+	}
+
 	r.Body = http.MaxBytesReader(w, r.Body, MaxAuxChannelBytes)
 	data, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -1490,7 +1532,7 @@ func (s *Server) handlePutAuxChannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, err := s.idx.Sidecars().WriteAuxChannel(asset.SidecarRoot, asset.RelPath, channel, data); err != nil {
+	if _, err := s.idx.Sidecars().WriteAuxChannelForRevision(asset.SidecarRoot, asset.RelPath, channel, data, liveRev); err != nil {
 		if errors.Is(err, sidecar.ErrInvalidAuxChannel) {
 			writeError(w, http.StatusBadRequest, "invalid auxiliary channel")
 			return
@@ -1506,13 +1548,15 @@ func (s *Server) handlePutAuxChannel(w http.ResponseWriter, r *http.Request) {
 	etag := auxChannelETag(data)
 	w.Header().Set("ETag", etag)
 	w.Header().Set("X-HDRT-Aux-Channel", channel)
+	w.Header().Set("X-HDRT-Source-Revision", liveRev)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":          true,
-		"assetId":     asset.ID,
-		"channel":     channel,
-		"bytes":       len(data),
-		"contentType": contentType,
-		"etag":        etag,
+		"ok":             true,
+		"assetId":        asset.ID,
+		"channel":        channel,
+		"bytes":          len(data),
+		"contentType":    contentType,
+		"etag":           etag,
+		"sourceRevision": liveRev,
 	})
 }
 

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"image/color"
@@ -18,9 +19,41 @@ import (
 	"github.com/thebigsasha/cloudedits/internal/auth"
 )
 
+func sampleDNGWithDims(w, h uint32) []byte {
+	var buf bytes.Buffer
+	buf.Write([]byte{'I', 'I'})
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(42))
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(8))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(2))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(256))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(4))
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(1))
+	_ = binary.Write(&buf, binary.LittleEndian, w)
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(257))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(4))
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(1))
+	_ = binary.Write(&buf, binary.LittleEndian, h)
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(0))
+	return buf.Bytes()
+}
+
+func sampleEXRWithDims(w, h int32) []byte {
+	var buf bytes.Buffer
+	buf.Write([]byte{0x76, 0x2F, 0x31, 0x01, 0x02, 0x00, 0x00, 0x00})
+	buf.WriteString("dataWindow\x00box2i\x00")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(16))
+	_ = binary.Write(&buf, binary.LittleEndian, int32(0))
+	_ = binary.Write(&buf, binary.LittleEndian, int32(0))
+	_ = binary.Write(&buf, binary.LittleEndian, w-1)
+	_ = binary.Write(&buf, binary.LittleEndian, h-1)
+	buf.WriteByte(0)
+	buf.Write([]byte{0xAA, 0xBB, 0xCC, 0xDD})
+	return buf.Bytes()
+}
+
 var (
-	sampleDNGBytes = []byte{'I', 'I', 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60}
-	sampleEXRBytes = []byte{0x76, 0x2F, 0x31, 0x01, 0x02, 0x00, 0x00, 0x00, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF}
+	sampleDNGBytes = sampleDNGWithDims(800, 600)
+	sampleEXRBytes = sampleEXRWithDims(800, 600)
 	sampleCubeLUT  = []byte("TITLE \"Film Warm\"\nLUT_3D_SIZE 2\n0.0 0.0 0.0\n1.0 0.0 0.0\n0.0 1.0 0.0\n1.0 1.0 0.0\n0.0 0.0 1.0\n1.0 0.0 1.0\n0.0 1.0 1.0\n1.0 1.0 1.0\n")
 )
 

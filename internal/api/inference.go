@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/thebigsasha/cloudedits/internal/index"
+	"github.com/thebigsasha/cloudedits/internal/sidecar"
 )
 
 const (
@@ -83,11 +84,14 @@ type inferenceManifestOptions struct {
 }
 
 type inferenceManifestAsset struct {
-	Index       int    `json:"index"`
-	ID          string `json:"id"`
-	InputPath   string `json:"inputPath"`
-	OutputPath  string `json:"outputPath"`
-	ArtifactKey string `json:"artifactKey"`
+	Index          int    `json:"index"`
+	ID             string `json:"id"`
+	InputPath      string `json:"inputPath"`
+	OutputPath     string `json:"outputPath"`
+	ArtifactKey    string `json:"artifactKey"`
+	SourceRevision string `json:"sourceRevision,omitempty"`
+	SourceWidth    int    `json:"sourceWidth,omitempty"`
+	SourceHeight   int    `json:"sourceHeight,omitempty"`
 }
 
 type inferenceManifest struct {
@@ -115,9 +119,13 @@ type inferenceItemStatus struct {
 }
 
 type inferenceItemRuntime struct {
-	sidecarRoot string
-	relPath     string
-	stagedPath  string
+	folderRoot     string
+	sidecarRoot    string
+	relPath        string
+	stagedPath     string
+	sourceRevision string
+	sourceWidth    int
+	sourceHeight   int
 }
 
 type inferenceJobStatus struct {
@@ -933,9 +941,32 @@ func (s *Server) runInferenceJob(job *inferenceJob, cmdArgv []string) {
 			artKey := job.items[i].ArtifactKey
 			job.mu.Unlock()
 
-			// Validate and commit the staged output atomically into the asset's
-			// canonical sidecar artifact (never fabricating output on invalid bytes).
-			meta, commitErr := s.idx.Sidecars().CommitPhotoArtifactFile(rt.sidecarRoot, rt.relPath, artKey, rt.stagedPath)
+			// Validate source-revision freshness and (for denoise) full-size
+			// dimensions before committing the staged output atomically into
+			// the asset's canonical sidecar artifact.
+			commitOpts := sidecar.PhotoArtifactWriteOptions{
+				SourceRevision:  rt.sourceRevision,
+				ExpectedWidth:   rt.sourceWidth,
+				ExpectedHeight:  rt.sourceHeight,
+				RequireFullSize: job.task == inferenceTaskDenoise,
+				Precommit: func() error {
+					if rt.sourceRevision == "" || rt.folderRoot == "" {
+						return nil
+					}
+					curRev, _, rErr := liveSourceRevision(&index.Asset{
+						FolderRoot: rt.folderRoot,
+						RelPath:    rt.relPath,
+					})
+					if rErr != nil {
+						return fmt.Errorf("source file unavailable during inference: %w", rErr)
+					}
+					if curRev != rt.sourceRevision {
+						return errors.New("source file changed during inference")
+					}
+					return nil
+				},
+			}
+			meta, commitErr := s.idx.Sidecars().CommitPhotoArtifactFileWithOptions(rt.sidecarRoot, rt.relPath, artKey, rt.stagedPath, commitOpts)
 
 			job.mu.Lock()
 			if job.items[i].Status != exportItemDone && job.items[i].Status != exportItemFailed {
@@ -1139,6 +1170,10 @@ func (s *Server) handleCreateInferenceJob(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, "maxEdge must be positive")
 		return
 	}
+	if task == inferenceTaskDenoise && req.Options.MaxEdge > 0 {
+		writeAPIError(w, http.StatusUnprocessableEntity, "denoise-requires-full-size", "denoise must run at full source resolution; maxEdge is not permitted")
+		return
+	}
 	if req.Options.Strength != nil {
 		v := *req.Options.Strength
 		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 100 {
@@ -1184,13 +1219,23 @@ func (s *Server) handleCreateInferenceJob(w http.ResponseWriter, r *http.Request
 	itemStatuses := make([]inferenceItemStatus, 0, len(resolved))
 	runtimeItems := make([]inferenceItemRuntime, 0, len(resolved))
 	for i, a := range resolved {
+		liveRev, _, rErr := liveSourceRevision(a)
+		if rErr != nil {
+			_ = os.RemoveAll(stagingDir)
+			writeError(w, http.StatusNotFound, fmt.Sprintf("source file missing for asset %q", a.ID))
+			return
+		}
+		srcW, srcH := liveSourceDimensions(a, liveRev)
 		stagedPath := filepath.Join(stagingDir, fmt.Sprintf("item-%d.%s", i, artifactKey))
 		manifestAssets = append(manifestAssets, inferenceManifestAsset{
-			Index:       i,
-			ID:          a.ID,
-			InputPath:   a.AbsPath,
-			OutputPath:  stagedPath,
-			ArtifactKey: artifactKey,
+			Index:          i,
+			ID:             a.ID,
+			InputPath:      a.AbsPath,
+			OutputPath:     stagedPath,
+			ArtifactKey:    artifactKey,
+			SourceRevision: liveRev,
+			SourceWidth:    srcW,
+			SourceHeight:   srcH,
 		})
 		itemStatuses = append(itemStatuses, inferenceItemStatus{
 			Index:       i,
@@ -1198,12 +1243,16 @@ func (s *Server) handleCreateInferenceJob(w http.ResponseWriter, r *http.Request
 			AssetID:     a.ID,
 			Status:      exportItemQueued,
 			ArtifactKey: artifactKey,
-			Megapixels:  itemMegapixels(a.Width, a.Height, req.Options.MaxEdge),
+			Megapixels:  itemMegapixels(srcW, srcH, req.Options.MaxEdge),
 		})
 		runtimeItems = append(runtimeItems, inferenceItemRuntime{
-			sidecarRoot: a.SidecarRoot,
-			relPath:     a.RelPath,
-			stagedPath:  stagedPath,
+			folderRoot:     a.FolderRoot,
+			sidecarRoot:    a.SidecarRoot,
+			relPath:        a.RelPath,
+			stagedPath:     stagedPath,
+			sourceRevision: liveRev,
+			sourceWidth:    srcW,
+			sourceHeight:   srcH,
 		})
 	}
 
@@ -1420,7 +1469,16 @@ func (s *Server) handleGetInferenceItemResult(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	f, meta, err := s.idx.Sidecars().OpenPhotoArtifact(asset.FolderRoot, asset.SidecarRoot, asset.RelPath, item.ArtifactKey)
+	liveRev, srcInfo, err := liveSourceRevision(asset)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "source file missing")
+		return
+	}
+
+	f, meta, err := s.idx.Sidecars().OpenPhotoArtifactWithOptions(asset.FolderRoot, asset.SidecarRoot, asset.RelPath, item.ArtifactKey, sidecar.PhotoArtifactReadOptions{
+		SourceRevision: liveRev,
+		SourceModTime:  srcInfo.ModTime(),
+	})
 	if errors.Is(err, os.ErrNotExist) {
 		writeError(w, http.StatusNotFound, "inference output artifact missing")
 		return
@@ -1431,5 +1489,5 @@ func (s *Server) handleGetInferenceItemResult(w http.ResponseWriter, r *http.Req
 	}
 	defer func() { _ = f.Close() }()
 
-	serveOpenedPhotoArtifact(w, r, f, meta)
+	serveOpenedPhotoArtifact(w, r, f, meta, liveRev)
 }

@@ -324,33 +324,76 @@ var fixedPhotoArtifactSuffixes = []string{
 	".mask.jpg",
 }
 
-// IsPhotoArtifactName reports whether name is a recognized per-photo derived
-// artifact filename (for example "<photo>.denoised.dng", "<photo>.denoised.exr",
-// "<photo>.depth.png", "<photo>.edit_thumbnail.jpg", or "<photo>.mask.sky.png").
-// These derived artifacts must never be indexed as standalone photos when they
-// sit colocated beside source photos.
-func IsPhotoArtifactName(name string) bool {
+// PhotoArtifactSourceName reports whether name has the exact compound shape of
+// a per-photo derived artifact ("<source-photo-filename><artifact-suffix>",
+// such as "IMG_0001.ARW.denoised.dng", "IMG_0001.JPG.mask.sky.png", or
+// "IMG_0001.JPG.depth.png") where the prefix before the suffix is itself a
+// supported media filename (and not a dotfile or another artifact).
+//
+// Standalone user photos such as "Holiday.denoised.dng", "Costume.mask.jpg",
+// or "IMG_0002.mask.party.jpg" lack a media filename prefix and return ok=false
+// so they are never mistaken for derived artifacts.
+func PhotoArtifactSourceName(name string) (sourceName string, spec PhotoArtifactSpec, ok bool) {
 	base := filepath.Base(name)
+	if base == "" || ShouldSkipName(base) {
+		return "", PhotoArtifactSpec{}, false
+	}
 	lower := strings.ToLower(base)
 	for _, suffix := range fixedPhotoArtifactSuffixes {
 		if len(lower) > len(suffix) && strings.HasSuffix(lower, suffix) {
-			return true
+			prefix := base[:len(base)-len(suffix)]
+			if !isArtifactOwnerFilename(prefix) {
+				return "", PhotoArtifactSpec{}, false
+			}
+			sp, valid := ParsePhotoArtifactSuffix(suffix)
+			if !valid {
+				return "", PhotoArtifactSpec{}, false
+			}
+			return prefix, sp, true
 		}
 	}
-	// Check named mask suffixes: "<prefix>.mask.<id>.png" or "<prefix>.mask.<id>.jpg".
-	var trimmed string
+	// Check named mask suffixes: "<source>.mask.<id>.png" or "<source>.mask.<id>.jpg".
+	var ext string
 	switch {
 	case strings.HasSuffix(lower, ".png"):
-		trimmed = strings.TrimSuffix(lower, ".png")
+		ext = ".png"
 	case strings.HasSuffix(lower, ".jpg"):
-		trimmed = strings.TrimSuffix(lower, ".jpg")
+		ext = ".jpg"
 	default:
-		return false
+		return "", PhotoArtifactSpec{}, false
 	}
+	trimmed := lower[:len(lower)-len(ext)]
 	idx := strings.LastIndex(trimmed, ".mask.")
 	if idx <= 0 {
-		return false
+		return "", PhotoArtifactSpec{}, false
 	}
 	id := trimmed[idx+len(".mask."):]
-	return maskIDPattern.MatchString(id)
+	if !maskIDPattern.MatchString(id) {
+		return "", PhotoArtifactSpec{}, false
+	}
+	prefix := base[:idx]
+	if !isArtifactOwnerFilename(prefix) {
+		return "", PhotoArtifactSpec{}, false
+	}
+	sp, valid := ParsePhotoArtifactSuffix(".mask." + id + ext)
+	if !valid {
+		return "", PhotoArtifactSpec{}, false
+	}
+	return prefix, sp, true
+}
+
+func isArtifactOwnerFilename(name string) bool {
+	if name == "" || ShouldSkipName(name) || IsEditThumbnailName(name) || IsAuxChannelName(name) {
+		return false
+	}
+	return IsMediaExtension(name)
+}
+
+// IsPhotoArtifactName reports whether name has the compound shape of a
+// per-photo derived artifact owned by a photo filename (for example
+// "IMG_0001.ARW.denoised.dng" or "IMG_0001.JPG.mask.sky.png"). Standalone user
+// photos like "Holiday.denoised.dng" or "Costume.mask.jpg" return false.
+func IsPhotoArtifactName(name string) bool {
+	_, _, ok := PhotoArtifactSourceName(name)
+	return ok
 }

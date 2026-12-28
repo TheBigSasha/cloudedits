@@ -1,6 +1,10 @@
 package formats
 
-import "testing"
+import (
+	"bytes"
+	"encoding/binary"
+	"testing"
+)
 
 func TestArtifactMagicValidators(t *testing.T) {
 	if !IsTIFFMagic([]byte{'I', 'I', 0x2A, 0x00, 0x08, 0x00}) {
@@ -93,28 +97,35 @@ func TestParsePhotoArtifactKey(t *testing.T) {
 }
 
 func TestPhotoArtifactScannerExclusion(t *testing.T) {
-	artifacts := []string{
-		"IMG_0001.ARW.denoised.dng",
-		"IMG_0001.ARW.DENOISED.DNG",
-		"IMG_0001.ARW.denoised.exr",
-		"DCIM/DSC0100.ARW.denoised.exr",
-		"IMG_0001.JPG.depth.png",
-		"IMG_0001.JPG.depth.jpg",
-		"IMG_0001.JPG.edit_thumbnail.jpg",
-		"IMG_0001.JPG.mask.png",
-		"IMG_0001.JPG.mask.jpg",
-		"IMG_0001.JPG.mask.subject.png",
-		"IMG_0001.JPG.mask.sky-1_a.jpg",
+	artifacts := []struct {
+		name       string
+		wantSource string
+	}{
+		{"IMG_0001.ARW.denoised.dng", "IMG_0001.ARW"},
+		{"IMG_0001.ARW.DENOISED.DNG", "IMG_0001.ARW"},
+		{"IMG_0001.ARW.denoised.exr", "IMG_0001.ARW"},
+		{"DCIM/DSC0100.ARW.denoised.exr", "DSC0100.ARW"},
+		{"IMG_0001.JPG.depth.png", "IMG_0001.JPG"},
+		{"IMG_0001.JPG.depth.jpg", "IMG_0001.JPG"},
+		{"IMG_0001.JPG.edit_thumbnail.jpg", "IMG_0001.JPG"},
+		{"IMG_0001.JPG.mask.png", "IMG_0001.JPG"},
+		{"IMG_0001.JPG.mask.jpg", "IMG_0001.JPG"},
+		{"IMG_0001.JPG.mask.subject.png", "IMG_0001.JPG"},
+		{"IMG_0001.JPG.mask.sky-1_a.jpg", "IMG_0001.JPG"},
 	}
-	for _, name := range artifacts {
-		if !IsPhotoArtifactName(name) {
-			t.Errorf("IsPhotoArtifactName(%q) = false, want true", name)
+	for _, tc := range artifacts {
+		src, _, ok := PhotoArtifactSourceName(tc.name)
+		if !ok || src != tc.wantSource {
+			t.Errorf("PhotoArtifactSourceName(%q) = (%q, %v), want (%q, true)", tc.name, src, ok, tc.wantSource)
 		}
-		if IsSupportedFile(name) {
-			t.Errorf("IsSupportedFile(%q) = true, want false (derived artifact)", name)
+		if !IsPhotoArtifactName(tc.name) {
+			t.Errorf("IsPhotoArtifactName(%q) = false, want true", tc.name)
 		}
 	}
 
+	// Standalone user photos whose names happen to end in .denoised.dng or
+	// .mask.jpg MUST remain supported photos and never be classified as
+	// derived artifacts of another photo.
 	photos := []string{
 		"IMG_0001.ARW",
 		"IMG_0001.DNG",
@@ -124,13 +135,117 @@ func TestPhotoArtifactScannerExclusion(t *testing.T) {
 		"mask.jpg",
 		"scene.exr",
 		"portrait.jpg",
+		"Holiday.denoised.dng",
+		"Costume.mask.jpg",
+		"IMG_0002.mask.party.jpg",
+		"Portrait.denoised.exr",
+		"Layer.mask.png",
 	}
 	for _, name := range photos {
 		if IsPhotoArtifactName(name) {
-			t.Errorf("IsPhotoArtifactName(%q) = true, want false for normal photo", name)
+			t.Errorf("IsPhotoArtifactName(%q) = true, want false for standalone user photo", name)
 		}
 		if !IsSupportedFile(name) {
-			t.Errorf("IsSupportedFile(%q) = false, want true for normal photo", name)
+			t.Errorf("IsSupportedFile(%q) = false, want true for standalone user photo", name)
 		}
+	}
+}
+
+func buildTestEXR(w, h, xMin, yMin int32) []byte {
+	var buf bytes.Buffer
+	buf.Write([]byte{0x76, 0x2F, 0x31, 0x01, 0x02, 0x00, 0x00, 0x00})
+	buf.WriteString("dataWindow\x00box2i\x00")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(16))
+	_ = binary.Write(&buf, binary.LittleEndian, xMin)
+	_ = binary.Write(&buf, binary.LittleEndian, yMin)
+	_ = binary.Write(&buf, binary.LittleEndian, xMin+w-1)
+	_ = binary.Write(&buf, binary.LittleEndian, yMin+h-1)
+	buf.WriteByte(0)
+	return buf.Bytes()
+}
+
+func buildTestTIFF(bo binary.ByteOrder, w, h uint32) []byte {
+	var buf bytes.Buffer
+	if bo == binary.LittleEndian {
+		buf.Write([]byte{'I', 'I'})
+	} else {
+		buf.Write([]byte{'M', 'M'})
+	}
+	_ = binary.Write(&buf, bo, uint16(42))
+	_ = binary.Write(&buf, bo, uint32(8))
+	_ = binary.Write(&buf, bo, uint16(2))
+	// ImageWidth (256)
+	_ = binary.Write(&buf, bo, uint16(256))
+	_ = binary.Write(&buf, bo, uint16(4))
+	_ = binary.Write(&buf, bo, uint32(1))
+	_ = binary.Write(&buf, bo, w)
+	// ImageLength (257)
+	_ = binary.Write(&buf, bo, uint16(257))
+	_ = binary.Write(&buf, bo, uint16(4))
+	_ = binary.Write(&buf, bo, uint32(1))
+	_ = binary.Write(&buf, bo, h)
+	// NextIFD = 0
+	_ = binary.Write(&buf, bo, uint32(0))
+	return buf.Bytes()
+}
+
+func TestParseEXRAndTIFFDimensions(t *testing.T) {
+	exr1 := buildTestEXR(800, 600, 0, 0)
+	if w, h, ok := ParseEXRDimensions(bytes.NewReader(exr1), int64(len(exr1))); !ok || w != 800 || h != 600 {
+		t.Fatalf("ParseEXRDimensions(800x600) = (%d,%d,%v)", w, h, ok)
+	}
+	exrOffset := buildTestEXR(1200, 800, 10, 20)
+	if w, h, ok := ParseEXRDimensions(bytes.NewReader(exrOffset), int64(len(exrOffset))); !ok || w != 1200 || h != 800 {
+		t.Fatalf("ParseEXRDimensions(offset) = (%d,%d,%v)", w, h, ok)
+	}
+	badEXR := []byte{0x76, 0x2F, 0x31, 0x01, 0x02, 0x00, 0x00, 0x00, 0x00}
+	if w, h, ok := ParseEXRDimensions(bytes.NewReader(badEXR), int64(len(badEXR))); ok {
+		t.Fatalf("ParseEXRDimensions(no dataWindow) unexpectedly succeeded: %dx%d", w, h)
+	}
+
+	for _, bo := range []binary.ByteOrder{binary.LittleEndian, binary.BigEndian} {
+		tif := buildTestTIFF(bo, 4000, 3000)
+		if w, h, ok := ParseTIFFDimensions(bytes.NewReader(tif), int64(len(tif))); !ok || w != 4000 || h != 3000 {
+			t.Fatalf("ParseTIFFDimensions(%v) = (%d,%d,%v)", bo, w, h, ok)
+		}
+	}
+
+	// Multi-IFD DNG: IFD0 is 160x120 thumbnail (NewSubfileType=1), SubIFD0 is 6000x4000 full-res (NewSubfileType=0).
+	var dng bytes.Buffer
+	dng.Write([]byte{'I', 'I'})
+	_ = binary.Write(&dng, binary.LittleEndian, uint16(42))
+	_ = binary.Write(&dng, binary.LittleEndian, uint32(8))
+	// IFD0 at offset 8: 4 entries (2 + 4*12 + 4 = 54 bytes -> SubIFD starts at 62).
+	subIFDOff := uint32(8 + 2 + 4*12 + 4)
+	_ = binary.Write(&dng, binary.LittleEndian, uint16(4))
+	writeEntry := func(tag, typ uint16, cnt, val uint32) {
+		_ = binary.Write(&dng, binary.LittleEndian, tag)
+		_ = binary.Write(&dng, binary.LittleEndian, typ)
+		_ = binary.Write(&dng, binary.LittleEndian, cnt)
+		_ = binary.Write(&dng, binary.LittleEndian, val)
+	}
+	writeEntry(254, 4, 1, 1)         // NewSubfileType = reduced preview
+	writeEntry(256, 4, 1, 160)       // ImageWidth = 160
+	writeEntry(257, 4, 1, 120)       // ImageLength = 120
+	writeEntry(330, 4, 1, subIFDOff) // SubIFDs
+	_ = binary.Write(&dng, binary.LittleEndian, uint32(0))
+	// SubIFD0 at offset 62: 3 entries
+	_ = binary.Write(&dng, binary.LittleEndian, uint16(3))
+	writeEntry(254, 4, 1, 0)    // NewSubfileType = full resolution
+	writeEntry(256, 4, 1, 6000) // ImageWidth = 6000
+	writeEntry(257, 4, 1, 4000) // ImageLength = 4000
+	_ = binary.Write(&dng, binary.LittleEndian, uint32(0))
+
+	dngBytes := dng.Bytes()
+	if w, h, ok := ParseTIFFDimensions(bytes.NewReader(dngBytes), int64(len(dngBytes))); !ok || w != 6000 || h != 4000 {
+		t.Fatalf("ParseTIFFDimensions(multi-IFD DNG) = (%d,%d,%v), want (6000,4000,true)", w, h, ok)
+	}
+
+	// DimensionsMatchFullSize checks.
+	if !DimensionsMatchFullSize(800, 600, 800, 600) || !DimensionsMatchFullSize(600, 800, 800, 600) {
+		t.Fatal("exact and transposed full-size dimensions must match")
+	}
+	if DimensionsMatchFullSize(400, 300, 800, 600) || DimensionsMatchFullSize(799, 600, 800, 600) || DimensionsMatchFullSize(0, 0, 800, 600) {
+		t.Fatal("reduced or zero dimensions must be rejected")
 	}
 }

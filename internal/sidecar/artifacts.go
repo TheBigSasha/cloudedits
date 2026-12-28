@@ -1,8 +1,10 @@
 package sidecar
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -27,7 +29,9 @@ const (
 	// MaxCubeBlobBytes caps content-addressed .cube LUT blobs (16 MiB).
 	MaxCubeBlobBytes = 16 * 1024 * 1024
 
-	cubeBlobsRelDir = "blobs/cube"
+	cubeBlobsRelDir      = "blobs/cube"
+	artifactMetaSuffix   = ".meta.json"
+	maxArtifactMetaBytes = 4096
 )
 
 var (
@@ -39,24 +43,55 @@ var (
 	ErrUnsupportedArtifactFormat = errors.New("unsupported artifact format")
 	// ErrArtifactTooLarge indicates an artifact payload exceeding its type's cap.
 	ErrArtifactTooLarge = errors.New("artifact exceeds size limit")
+	// ErrArtifactDimensionMismatch indicates a denoised artifact whose header
+	// lacks valid dimensions or does not match the full-size source image.
+	ErrArtifactDimensionMismatch = errors.New("denoised artifact dimensions do not match full-size source")
 	// ErrChecksumMismatch indicates a content-addressed blob whose payload
 	// SHA-256 digest does not match the requested digest.
 	ErrChecksumMismatch = errors.New("content sha256 mismatch")
 )
 
+// PhotoArtifactWriteOptions controls source-revision binding, optional
+// precommit checks, and full-size dimension enforcement on write.
+type PhotoArtifactWriteOptions struct {
+	SourceRevision  string
+	ExpectedWidth   int
+	ExpectedHeight  int
+	RequireFullSize bool
+	// Precommit runs under the artifact slot's write lock immediately before
+	// atomic rename. Returning a non-nil error aborts the commit cleanly.
+	Precommit func() error
+}
+
+// PhotoArtifactReadOptions controls source-revision freshness validation when
+// opening, stating, or listing per-photo artifacts.
+type PhotoArtifactReadOptions struct {
+	SourceRevision string
+	SourceModTime  time.Time
+}
+
+type photoArtifactMetaFile struct {
+	SourceRevision string `json:"sourceRevision,omitempty"`
+	Width          int    `json:"width,omitempty"`
+	Height         int    `json:"height,omitempty"`
+}
+
 // PhotoArtifactMeta describes one stored per-photo artifact.
 type PhotoArtifactMeta struct {
-	Key         string    `json:"key"`
-	Family      string    `json:"family"`
-	MaskID      string    `json:"maskId,omitempty"`
-	Suffix      string    `json:"-"`
-	ContentType string    `json:"contentType"`
-	Bytes       int64     `json:"bytes"`
-	ETag        string    `json:"etag"`
-	UpdatedAt   string    `json:"updatedAt"`
-	ModTime     time.Time `json:"-"`
-	SourcePath  string    `json:"-"`
-	Colocated   bool      `json:"colocated,omitempty"`
+	Key            string    `json:"key"`
+	Family         string    `json:"family"`
+	MaskID         string    `json:"maskId,omitempty"`
+	Suffix         string    `json:"-"`
+	ContentType    string    `json:"contentType"`
+	Bytes          int64     `json:"bytes"`
+	ETag           string    `json:"etag"`
+	SourceRevision string    `json:"sourceRevision,omitempty"`
+	Width          int       `json:"width,omitempty"`
+	Height         int       `json:"height,omitempty"`
+	UpdatedAt      string    `json:"updatedAt"`
+	ModTime        time.Time `json:"-"`
+	SourcePath     string    `json:"-"`
+	Colocated      bool      `json:"colocated,omitempty"`
 }
 
 // CubeBlobMeta describes one content-addressed .cube LUT blob.
@@ -97,7 +132,7 @@ func CubeBlobETag(sha256Hex string) string {
 }
 
 // photoArtifactLockKey returns the per-asset mutex key shared with legacy
-// /aux/depth and /edit-thumbnail endpoints so concurrent writes serialize.
+// /aux/depth and /edit-thumbnail endpoints so concurrent commits serialize.
 func photoArtifactLockKey(sidecarRoot, relPosix string, spec formats.PhotoArtifactSpec) (string, error) {
 	switch spec.Family {
 	case formats.ArtifactFamilyDepth:
@@ -146,29 +181,70 @@ func validateArtifactFile(f *os.File, info os.FileInfo, suffix string, limit int
 	return sum, nil
 }
 
-func buildArtifactMeta(spec formats.PhotoArtifactSpec, suffix, srcPath string, info os.FileInfo, sum [32]byte, colocated bool) *PhotoArtifactMeta {
+// artifactFreshInRoot validates that a stored artifact file matches opts.
+// Canonical artifacts carrying a .meta.json record MUST match opts.SourceRevision
+// exactly. Untagged canonical or colocated artifacts are rejected if the source
+// photo's ModTime is strictly newer than the artifact's ModTime.
+func artifactFreshInRoot(root *os.Root, rel string, info os.FileInfo, opts PhotoArtifactReadOptions, colocated bool) (photoArtifactMetaFile, bool) {
+	if !colocated {
+		raw, _, err := safefile.ReadRegularInRoot(root, rel+artifactMetaSuffix, maxArtifactMetaBytes)
+		if err == nil {
+			var mf photoArtifactMetaFile
+			if uErr := json.Unmarshal(raw, &mf); uErr != nil {
+				return photoArtifactMetaFile{}, false
+			}
+			if opts.SourceRevision != "" && (mf.SourceRevision == "" || mf.SourceRevision != opts.SourceRevision) {
+				return photoArtifactMetaFile{}, false
+			}
+			return mf, true
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			if opts.SourceRevision != "" {
+				return photoArtifactMetaFile{}, false
+			}
+		}
+	}
+	if opts.SourceRevision != "" && !opts.SourceModTime.IsZero() && info.ModTime().Before(opts.SourceModTime) {
+		return photoArtifactMetaFile{}, false
+	}
+	return photoArtifactMetaFile{}, true
+}
+
+func buildArtifactMeta(spec formats.PhotoArtifactSpec, suffix, srcPath string, info os.FileInfo, sum [32]byte, mf photoArtifactMetaFile, colocated bool) *PhotoArtifactMeta {
 	key := strings.TrimPrefix(suffix, ".")
 	return &PhotoArtifactMeta{
-		Key:         key,
-		Family:      spec.Family,
-		MaskID:      spec.MaskID,
-		Suffix:      suffix,
-		ContentType: formats.PhotoArtifactContentType(suffix),
-		Bytes:       info.Size(),
-		ETag:        ArtifactETag(sum),
-		UpdatedAt:   info.ModTime().UTC().Format(time.RFC3339),
-		ModTime:     info.ModTime().UTC(),
-		SourcePath:  srcPath,
-		Colocated:   colocated,
+		Key:            key,
+		Family:         spec.Family,
+		MaskID:         spec.MaskID,
+		Suffix:         suffix,
+		ContentType:    formats.PhotoArtifactContentType(suffix),
+		Bytes:          info.Size(),
+		ETag:           ArtifactETag(sum),
+		SourceRevision: mf.SourceRevision,
+		Width:          mf.Width,
+		Height:         mf.Height,
+		UpdatedAt:      info.ModTime().UTC().Format(time.RFC3339),
+		ModTime:        info.ModTime().UTC(),
+		SourcePath:     srcPath,
+		Colocated:      colocated,
 	}
 }
 
-// OpenPhotoArtifact opens a per-photo artifact for streaming read (seeking
-// back to offset 0 after verifying regular file, size cap, and magic bytes).
-// It checks <sidecarRoot> via os.Root first (preferring newest mtime across
-// candidate suffixes), then falls back to a strictly read-only colocated copy
-// under <folderRoot> via os.Root. The caller must close the returned *os.File.
+// OpenPhotoArtifact opens a per-photo artifact for streaming read without
+// enforcing source-revision freshness. Prefer OpenPhotoArtifactWithOptions
+// when serving live HTTP API requests.
 func (s *Store) OpenPhotoArtifact(folderRoot, sidecarRoot, relPosix, key string) (*os.File, *PhotoArtifactMeta, error) {
+	return s.OpenPhotoArtifactWithOptions(folderRoot, sidecarRoot, relPosix, key, PhotoArtifactReadOptions{})
+}
+
+// OpenPhotoArtifactWithOptions opens a per-photo artifact for streaming read
+// (seeking back to offset 0 after verifying regular file, freshness against
+// opts, size cap, and magic bytes). It checks <sidecarRoot> via os.Root first
+// (preferring newest mtime across candidate suffixes), then falls back to a
+// strictly read-only colocated copy under <folderRoot> via os.Root.
+// Concurrent readers run in parallel under RLock and are never blocked by
+// in-progress uploads staging bytes from the network.
+func (s *Store) OpenPhotoArtifactWithOptions(folderRoot, sidecarRoot, relPosix, key string, opts PhotoArtifactReadOptions) (*os.File, *PhotoArtifactMeta, error) {
 	spec, ok := formats.ParsePhotoArtifactKey(key)
 	if !ok {
 		return nil, nil, fmt.Errorf("%w: %q", ErrInvalidArtifact, key)
@@ -180,17 +256,17 @@ func (s *Store) OpenPhotoArtifact(folderRoot, sidecarRoot, relPosix, key string)
 	limit := MaxPhotoArtifactBytesFor(spec)
 
 	lk := s.lockFor(lockKey)
-	lk.mu.Lock()
-	defer lk.mu.Unlock()
+	lk.mu.RLock()
+	defer lk.mu.RUnlock()
 
-	if f, meta, err := openNewestArtifactInRoot(sidecarRoot, relPosix, spec, limit, false); err == nil {
+	if f, meta, err := openNewestArtifactInRoot(sidecarRoot, relPosix, spec, limit, opts, false); err == nil {
 		return f, meta, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, nil, err
 	}
 
 	if folderRoot != "" {
-		if f, meta, err := openNewestArtifactInRoot(folderRoot, relPosix, spec, limit, true); err == nil {
+		if f, meta, err := openNewestArtifactInRoot(folderRoot, relPosix, spec, limit, opts, true); err == nil {
 			return f, meta, nil
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return nil, nil, err
@@ -200,10 +276,15 @@ func (s *Store) OpenPhotoArtifact(folderRoot, sidecarRoot, relPosix, key string)
 }
 
 // StatPhotoArtifact inspects a per-photo artifact and returns its verified
-// metadata (Content-Type, byte size, strong ETag, UpdatedAt) without keeping a
-// file descriptor open. Used for HEAD requests.
+// metadata without keeping a file descriptor open.
 func (s *Store) StatPhotoArtifact(folderRoot, sidecarRoot, relPosix, key string) (*PhotoArtifactMeta, error) {
-	f, meta, err := s.OpenPhotoArtifact(folderRoot, sidecarRoot, relPosix, key)
+	return s.StatPhotoArtifactWithOptions(folderRoot, sidecarRoot, relPosix, key, PhotoArtifactReadOptions{})
+}
+
+// StatPhotoArtifactWithOptions inspects a per-photo artifact with
+// source-revision freshness validation. Used for HEAD requests.
+func (s *Store) StatPhotoArtifactWithOptions(folderRoot, sidecarRoot, relPosix, key string, opts PhotoArtifactReadOptions) (*PhotoArtifactMeta, error) {
+	f, meta, err := s.OpenPhotoArtifactWithOptions(folderRoot, sidecarRoot, relPosix, key, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -213,7 +294,13 @@ func (s *Store) StatPhotoArtifact(folderRoot, sidecarRoot, relPosix, key string)
 
 // ReadPhotoArtifact reads a per-photo artifact's bytes and verified metadata.
 func (s *Store) ReadPhotoArtifact(folderRoot, sidecarRoot, relPosix, key string) ([]byte, *PhotoArtifactMeta, error) {
-	f, meta, err := s.OpenPhotoArtifact(folderRoot, sidecarRoot, relPosix, key)
+	return s.ReadPhotoArtifactWithOptions(folderRoot, sidecarRoot, relPosix, key, PhotoArtifactReadOptions{})
+}
+
+// ReadPhotoArtifactWithOptions reads a per-photo artifact's bytes and verified
+// metadata with source-revision freshness validation.
+func (s *Store) ReadPhotoArtifactWithOptions(folderRoot, sidecarRoot, relPosix, key string, opts PhotoArtifactReadOptions) ([]byte, *PhotoArtifactMeta, error) {
+	f, meta, err := s.OpenPhotoArtifactWithOptions(folderRoot, sidecarRoot, relPosix, key, opts)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -225,7 +312,7 @@ func (s *Store) ReadPhotoArtifact(folderRoot, sidecarRoot, relPosix, key string)
 	return data, meta, nil
 }
 
-func openNewestArtifactInRoot(rootDir, relPosix string, spec formats.PhotoArtifactSpec, limit int64, colocated bool) (*os.File, *PhotoArtifactMeta, error) {
+func openNewestArtifactInRoot(rootDir, relPosix string, spec formats.PhotoArtifactSpec, limit int64, opts PhotoArtifactReadOptions, colocated bool) (*os.File, *PhotoArtifactMeta, error) {
 	root, err := openSidecarRoot(rootDir, false, false)
 	if err != nil {
 		return nil, nil, err
@@ -267,6 +354,11 @@ func openNewestArtifactInRoot(rootDir, relPosix string, spec formats.PhotoArtifa
 			}
 			return nil, nil, err
 		}
+		mf, fresh := artifactFreshInRoot(root, rel, info, opts, colocated)
+		if !fresh {
+			_ = f.Close()
+			continue
+		}
 		sum, err := validateArtifactFile(f, info, suffix, limit)
 		if err != nil {
 			_ = f.Close()
@@ -278,7 +370,7 @@ func openNewestArtifactInRoot(rootDir, relPosix string, spec formats.PhotoArtifa
 			}
 			return nil, nil, err
 		}
-		meta := buildArtifactMeta(spec, suffix, target, info, sum, colocated)
+		meta := buildArtifactMeta(spec, suffix, target, info, sum, mf, colocated)
 		if bestFile == nil || meta.ModTime.After(bestMeta.ModTime) {
 			if bestFile != nil {
 				_ = bestFile.Close()
@@ -296,192 +388,44 @@ func openNewestArtifactInRoot(rootDir, relPosix string, spec formats.PhotoArtifa
 }
 
 // WritePhotoArtifact atomically writes a typed per-photo artifact under
-// <sidecarRoot>, validating magic bytes and size limits and removing any stale
-// opposite-format sibling in the same slot under the shared per-asset lock.
-// Source photo folders are never modified.
+// <sidecarRoot>. Source photo folders are never modified.
 func (s *Store) WritePhotoArtifact(sidecarRoot, relPosix, key string, data []byte) (*PhotoArtifactMeta, error) {
-	spec, ok := formats.ParsePhotoArtifactKey(key)
-	if !ok {
-		return nil, fmt.Errorf("%w: %q", ErrInvalidArtifact, key)
-	}
-	limit := MaxPhotoArtifactBytesFor(spec)
-	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("%w: artifact %q exceeds %d bytes", ErrArtifactTooLarge, key, limit)
-	}
-	suffix, _, matched := formats.PhotoArtifactMatchData(spec, data)
-	if !matched {
-		return nil, fmt.Errorf("%w: payload does not match %q", ErrUnsupportedArtifactFormat, key)
-	}
-	lockKey, err := photoArtifactLockKey(sidecarRoot, relPosix, spec)
-	if err != nil {
-		return nil, err
-	}
-	target, err := SafeJoinRel(sidecarRoot, relPosix+suffix)
-	if err != nil {
-		return nil, err
-	}
+	return s.WritePhotoArtifactWithOptions(sidecarRoot, relPosix, key, data, PhotoArtifactWriteOptions{})
+}
 
-	lk := s.lockFor(lockKey)
-	lk.mu.Lock()
-	defer lk.mu.Unlock()
-
-	durable := durableWrites && spec.Family != formats.ArtifactFamilyEditThumbnail
-	if err := writeAtomic(sidecarRoot, target, data, durable); err != nil {
-		return nil, err
-	}
-	if err := cleanupSiblingArtifacts(sidecarRoot, relPosix, suffix, spec.AllFamilySuffixes, durable); err != nil {
-		return nil, err
-	}
-
-	sum := sha256.Sum256(data)
-	now := time.Now().UTC()
-	if info, serr := os.Stat(target); serr == nil {
-		now = info.ModTime().UTC()
-	}
-	return &PhotoArtifactMeta{
-		Key:         strings.TrimPrefix(suffix, "."),
-		Family:      spec.Family,
-		MaskID:      spec.MaskID,
-		Suffix:      suffix,
-		ContentType: formats.PhotoArtifactContentType(suffix),
-		Bytes:       int64(len(data)),
-		ETag:        ArtifactETag(sum),
-		UpdatedAt:   now.Format(time.RFC3339),
-		ModTime:     now,
-		SourcePath:  target,
-	}, nil
+// WritePhotoArtifactWithOptions atomically writes a typed per-photo artifact
+// with source-revision metadata and optional full-size dimension enforcement.
+func (s *Store) WritePhotoArtifactWithOptions(sidecarRoot, relPosix, key string, data []byte, opts PhotoArtifactWriteOptions) (*PhotoArtifactMeta, error) {
+	return s.stageAndCommitPhotoArtifact(sidecarRoot, relPosix, key, bytes.NewReader(data), opts)
 }
 
 // WritePhotoArtifactStream reads a typed per-photo artifact from r, validates
 // its leading magic bytes and strict size limit, computes its SHA-256 digest,
 // and commits it atomically into <sidecarRoot> via os.Root with bounded memory.
-// Source photo folders are never modified.
 func (s *Store) WritePhotoArtifactStream(sidecarRoot, relPosix, key string, r io.Reader) (*PhotoArtifactMeta, error) {
-	spec, ok := formats.ParsePhotoArtifactKey(key)
-	if !ok {
-		return nil, fmt.Errorf("%w: %q", ErrInvalidArtifact, key)
-	}
-	limit := MaxPhotoArtifactBytesFor(spec)
-
-	var head [16]byte
-	n, err := io.ReadFull(r, head[:])
-	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
-		return nil, err
-	}
-	if n == 0 {
-		return nil, fmt.Errorf("%w: empty payload for %q", ErrUnsupportedArtifactFormat, key)
-	}
-	suffix, _, matched := formats.PhotoArtifactMatchData(spec, head[:n])
-	if !matched {
-		return nil, fmt.Errorf("%w: payload does not match %q", ErrUnsupportedArtifactFormat, key)
-	}
-
-	lockKey, err := photoArtifactLockKey(sidecarRoot, relPosix, spec)
-	if err != nil {
-		return nil, err
-	}
-	target, err := SafeJoinRel(sidecarRoot, relPosix+suffix)
-	if err != nil {
-		return nil, err
-	}
-	relTarget, err := relWithinRoot(sidecarRoot, target)
-	if err != nil {
-		return nil, err
-	}
-
-	lk := s.lockFor(lockKey)
-	lk.mu.Lock()
-	defer lk.mu.Unlock()
-
-	durable := durableWrites && spec.Family != formats.ArtifactFamilyEditThumbnail
-	root, err := openSidecarRoot(sidecarRoot, true, durable)
-	if err != nil {
-		return nil, fmt.Errorf("open sidecar root: %w", err)
-	}
-	defer func() { _ = root.Close() }()
-
-	if err := ensureDirInRoot(root, sidecarRoot, ".tmp", durable); err != nil {
-		return nil, fmt.Errorf("create .tmp dir: %w", err)
-	}
-	relTargetDir := filepath.Dir(relTarget)
-	if err := ensureDirInRoot(root, sidecarRoot, relTargetDir, durable); err != nil {
-		return nil, fmt.Errorf("create target dir: %w", err)
-	}
-
-	tmpRel := filepath.Join(".tmp", randomHex(16)+".tmp")
-	dst, err := root.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
-	if err != nil {
-		return nil, fmt.Errorf("create staging file: %w", err)
-	}
-	renamed := false
-	defer func() {
-		if !renamed {
-			_ = root.Remove(tmpRel)
-		}
-	}()
-
-	h := sha256.New()
-	mw := io.MultiWriter(dst, h)
-	if _, err := mw.Write(head[:n]); err != nil {
-		_ = dst.Close()
-		return nil, fmt.Errorf("write staging header: %w", err)
-	}
-	copied, err := io.Copy(mw, io.LimitReader(r, limit-int64(n)+1))
-	if err != nil {
-		_ = dst.Close()
-		return nil, err
-	}
-	totalBytes := int64(n) + copied
-	if totalBytes > limit {
-		_ = dst.Close()
-		return nil, fmt.Errorf("%w: artifact %q exceeds %d bytes", ErrArtifactTooLarge, key, limit)
-	}
-	if durable {
-		if err := syncFile(dst); err != nil {
-			_ = dst.Close()
-			return nil, fmt.Errorf("fsync staging file: %w", err)
-		}
-	}
-	if err := dst.Close(); err != nil {
-		return nil, fmt.Errorf("close staging file: %w", err)
-	}
-	if err := root.Rename(tmpRel, relTarget); err != nil {
-		return nil, fmt.Errorf("atomic rename: %w", err)
-	}
-	renamed = true
-	if durable {
-		if err := syncDir(filepath.Join(sidecarRoot, relTargetDir)); err != nil {
-			return nil, fmt.Errorf("fsync target directory: %w", err)
-		}
-	}
-	if err := cleanupSiblingArtifacts(sidecarRoot, relPosix, suffix, spec.AllFamilySuffixes, durable); err != nil {
-		return nil, err
-	}
-
-	var sum [32]byte
-	copy(sum[:], h.Sum(nil))
-	now := time.Now().UTC()
-	if info, serr := root.Stat(relTarget); serr == nil {
-		now = info.ModTime().UTC()
-	}
-	return &PhotoArtifactMeta{
-		Key:         strings.TrimPrefix(suffix, "."),
-		Family:      spec.Family,
-		MaskID:      spec.MaskID,
-		Suffix:      suffix,
-		ContentType: formats.PhotoArtifactContentType(suffix),
-		Bytes:       totalBytes,
-		ETag:        ArtifactETag(sum),
-		UpdatedAt:   now.Format(time.RFC3339),
-		ModTime:     now,
-		SourcePath:  target,
-	}, nil
+	return s.WritePhotoArtifactStreamWithOptions(sidecarRoot, relPosix, key, r, PhotoArtifactWriteOptions{})
 }
 
-// CommitPhotoArtifactFile validates a staged artifact file (streaming magic
-// check, byte cap, and SHA-256 digest) and commits it atomically into
-// <sidecarRoot> via os.Root without buffering large outputs in RAM.
+// WritePhotoArtifactStreamWithOptions streams a typed per-photo artifact from r
+// into a private staging file WITHOUT holding any lock (so slow uploads never
+// block readers), validates magic bytes, size limits, and optional full-size
+// denoise dimensions, and acquires the slot's write lock only for the atomic
+// rename + metadata commit + stale sibling cleanup.
+func (s *Store) WritePhotoArtifactStreamWithOptions(sidecarRoot, relPosix, key string, r io.Reader, opts PhotoArtifactWriteOptions) (*PhotoArtifactMeta, error) {
+	return s.stageAndCommitPhotoArtifact(sidecarRoot, relPosix, key, r, opts)
+}
+
+// CommitPhotoArtifactFile validates a staged artifact file and commits it
+// atomically into <sidecarRoot> via os.Root without buffering large outputs.
 func (s *Store) CommitPhotoArtifactFile(sidecarRoot, relPosix, key, stagedPath string) (*PhotoArtifactMeta, error) {
+	return s.CommitPhotoArtifactFileWithOptions(sidecarRoot, relPosix, key, stagedPath, PhotoArtifactWriteOptions{})
+}
+
+// CommitPhotoArtifactFileWithOptions validates a staged artifact file (magic,
+// size limit, SHA-256, and optional full-size denoise dimensions) without
+// holding locks across file copy/fsync, then commits it atomically with its
+// source-revision metadata under the slot's write lock.
+func (s *Store) CommitPhotoArtifactFileWithOptions(sidecarRoot, relPosix, key, stagedPath string, opts PhotoArtifactWriteOptions) (*PhotoArtifactMeta, error) {
 	spec, ok := formats.ParsePhotoArtifactKey(key)
 	if !ok {
 		return nil, fmt.Errorf("%w: %q", ErrInvalidArtifact, key)
@@ -508,14 +452,32 @@ func (s *Store) CommitPhotoArtifactFile(sidecarRoot, relPosix, key, stagedPath s
 	}
 	defer func() { _ = srcFile.Close() }()
 
+	return s.stageAndCommitPhotoArtifact(sidecarRoot, relPosix, key, srcFile, opts)
+}
+
+func (s *Store) stageAndCommitPhotoArtifact(
+	sidecarRoot, relPosix, key string,
+	r io.Reader,
+	opts PhotoArtifactWriteOptions,
+) (*PhotoArtifactMeta, error) {
+	spec, ok := formats.ParsePhotoArtifactKey(key)
+	if !ok {
+		return nil, fmt.Errorf("%w: %q", ErrInvalidArtifact, key)
+	}
+	limit := MaxPhotoArtifactBytesFor(spec)
+
+	// 1. Read leading bytes and verify format magic BEFORE taking any lock.
 	var head [16]byte
-	n, err := io.ReadFull(srcFile, head[:])
+	n, err := io.ReadFull(r, head[:])
 	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
 		return nil, err
 	}
+	if n == 0 {
+		return nil, fmt.Errorf("%w: empty payload for %q", ErrUnsupportedArtifactFormat, key)
+	}
 	suffix, _, matched := formats.PhotoArtifactMatchData(spec, head[:n])
 	if !matched {
-		return nil, fmt.Errorf("%w: staged output does not match %q", ErrUnsupportedArtifactFormat, key)
+		return nil, fmt.Errorf("%w: payload does not match %q", ErrUnsupportedArtifactFormat, key)
 	}
 
 	lockKey, err := photoArtifactLockKey(sidecarRoot, relPosix, spec)
@@ -530,11 +492,10 @@ func (s *Store) CommitPhotoArtifactFile(sidecarRoot, relPosix, key, stagedPath s
 	if err != nil {
 		return nil, err
 	}
+	relTargetDir := filepath.Dir(relTarget)
 
-	lk := s.lockFor(lockKey)
-	lk.mu.Lock()
-	defer lk.mu.Unlock()
-
+	// 2. Stage payload into a unique private .tmp file WITHOUT holding any lock.
+	// Slow network uploads or large 256 MiB copies never block concurrent readers.
 	durable := durableWrites && spec.Family != formats.ArtifactFamilyEditThumbnail
 	root, err := openSidecarRoot(sidecarRoot, true, durable)
 	if err != nil {
@@ -545,13 +506,12 @@ func (s *Store) CommitPhotoArtifactFile(sidecarRoot, relPosix, key, stagedPath s
 	if err := ensureDirInRoot(root, sidecarRoot, ".tmp", durable); err != nil {
 		return nil, fmt.Errorf("create .tmp dir: %w", err)
 	}
-	relTargetDir := filepath.Dir(relTarget)
 	if err := ensureDirInRoot(root, sidecarRoot, relTargetDir, durable); err != nil {
 		return nil, fmt.Errorf("create target dir: %w", err)
 	}
 
 	tmpRel := filepath.Join(".tmp", randomHex(16)+".tmp")
-	dst, err := root.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	dst, err := root.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o644)
 	if err != nil {
 		return nil, fmt.Errorf("create staging file: %w", err)
 	}
@@ -568,16 +528,36 @@ func (s *Store) CommitPhotoArtifactFile(sidecarRoot, relPosix, key, stagedPath s
 		_ = dst.Close()
 		return nil, fmt.Errorf("write staging header: %w", err)
 	}
-	copied, err := io.Copy(mw, io.LimitReader(srcFile, limit-int64(n)+1))
+	copied, err := io.Copy(mw, io.LimitReader(r, limit-int64(n)+1))
 	if err != nil {
 		_ = dst.Close()
-		return nil, fmt.Errorf("copy staged artifact: %w", err)
+		return nil, err
 	}
 	totalBytes := int64(n) + copied
 	if totalBytes > limit {
 		_ = dst.Close()
-		return nil, fmt.Errorf("%w: staged output exceeds %d bytes", ErrArtifactTooLarge, limit)
+		return nil, fmt.Errorf("%w: artifact %q exceeds %d bytes", ErrArtifactTooLarge, key, limit)
 	}
+
+	// 3. Enforce full-size dimensions on denoised outputs BEFORE committing.
+	var outW, outH int
+	if spec.Family == formats.ArtifactFamilyDenoised {
+		parsedW, parsedH, parsedOK := formats.ParsePhotoArtifactDimensions(suffix, dst, totalBytes)
+		if opts.RequireFullSize {
+			if !parsedOK {
+				_ = dst.Close()
+				return nil, fmt.Errorf("%w: denoised %s payload missing valid image dimensions", ErrArtifactDimensionMismatch, suffix)
+			}
+			if !formats.DimensionsMatchFullSize(parsedW, parsedH, opts.ExpectedWidth, opts.ExpectedHeight) {
+				_ = dst.Close()
+				return nil, fmt.Errorf("%w: denoised %s is %dx%d, source is %dx%d", ErrArtifactDimensionMismatch, suffix, parsedW, parsedH, opts.ExpectedWidth, opts.ExpectedHeight)
+			}
+		}
+		if parsedOK {
+			outW, outH = parsedW, parsedH
+		}
+	}
+
 	if durable {
 		if err := syncFile(dst); err != nil {
 			_ = dst.Close()
@@ -587,17 +567,75 @@ func (s *Store) CommitPhotoArtifactFile(sidecarRoot, relPosix, key, stagedPath s
 	if err := dst.Close(); err != nil {
 		return nil, fmt.Errorf("close staging file: %w", err)
 	}
+
+	// 4. Stage companion .meta.json (if recording revision or dimensions) WITHOUT lock.
+	var tmpMetaRel string
+	metaRenamed := false
+	if opts.SourceRevision != "" || outW > 0 || outH > 0 {
+		mfBytes, mErr := json.Marshal(photoArtifactMetaFile{
+			SourceRevision: opts.SourceRevision,
+			Width:          outW,
+			Height:         outH,
+		})
+		if mErr != nil {
+			return nil, fmt.Errorf("marshal artifact metadata: %w", mErr)
+		}
+		tmpMetaRel = filepath.Join(".tmp", randomHex(16)+".tmp")
+		mf, fErr := root.OpenFile(tmpMetaRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if fErr != nil {
+			return nil, fmt.Errorf("create metadata staging file: %w", fErr)
+		}
+		defer func() {
+			if !metaRenamed {
+				_ = root.Remove(tmpMetaRel)
+			}
+		}()
+		if _, wErr := mf.Write(mfBytes); wErr != nil {
+			_ = mf.Close()
+			return nil, fmt.Errorf("write metadata staging file: %w", wErr)
+		}
+		if durable {
+			if sErr := syncFile(mf); sErr != nil {
+				_ = mf.Close()
+				return nil, fmt.Errorf("fsync metadata staging file: %w", sErr)
+			}
+		}
+		if cErr := mf.Close(); cErr != nil {
+			return nil, fmt.Errorf("close metadata staging file: %w", cErr)
+		}
+	}
+
+	// 5. Acquire per-slot write lock ONLY for the instant atomic commit:
+	// precommit check -> rename payload -> rename metadata -> remove stale siblings.
+	lk := s.lockFor(lockKey)
+	lk.mu.Lock()
+	defer lk.mu.Unlock()
+
+	if opts.Precommit != nil {
+		if err := opts.Precommit(); err != nil {
+			return nil, err
+		}
+	}
+
 	if err := root.Rename(tmpRel, relTarget); err != nil {
 		return nil, fmt.Errorf("atomic rename: %w", err)
 	}
 	renamed = true
+	if tmpMetaRel != "" {
+		if err := root.Rename(tmpMetaRel, relTarget+artifactMetaSuffix); err != nil {
+			return nil, fmt.Errorf("atomic rename metadata: %w", err)
+		}
+		metaRenamed = true
+	} else {
+		_ = root.Remove(relTarget + artifactMetaSuffix)
+	}
+	if err := cleanupSiblingArtifactsInRoot(root, sidecarRoot, relPosix, suffix, spec.AllFamilySuffixes); err != nil {
+		return nil, err
+	}
 	if durable {
 		if err := syncDir(filepath.Join(sidecarRoot, relTargetDir)); err != nil {
 			return nil, fmt.Errorf("fsync target directory: %w", err)
 		}
-	}
-	if err := cleanupSiblingArtifacts(sidecarRoot, relPosix, suffix, spec.AllFamilySuffixes, durable); err != nil {
-		return nil, err
 	}
 
 	var sum [32]byte
@@ -607,34 +645,26 @@ func (s *Store) CommitPhotoArtifactFile(sidecarRoot, relPosix, key, stagedPath s
 		now = info.ModTime().UTC()
 	}
 	return &PhotoArtifactMeta{
-		Key:         strings.TrimPrefix(suffix, "."),
-		Family:      spec.Family,
-		MaskID:      spec.MaskID,
-		Suffix:      suffix,
-		ContentType: formats.PhotoArtifactContentType(suffix),
-		Bytes:       totalBytes,
-		ETag:        ArtifactETag(sum),
-		UpdatedAt:   now.Format(time.RFC3339),
-		ModTime:     now,
-		SourcePath:  target,
+		Key:            strings.TrimPrefix(suffix, "."),
+		Family:         spec.Family,
+		MaskID:         spec.MaskID,
+		Suffix:         suffix,
+		ContentType:    formats.PhotoArtifactContentType(suffix),
+		Bytes:          totalBytes,
+		ETag:           ArtifactETag(sum),
+		SourceRevision: opts.SourceRevision,
+		Width:          outW,
+		Height:         outH,
+		UpdatedAt:      now.Format(time.RFC3339),
+		ModTime:        now,
+		SourcePath:     target,
 	}, nil
 }
 
-func cleanupSiblingArtifacts(sidecarRoot, relPosix, keptSuffix string, familySuffixes []string, durable bool) error {
+func cleanupSiblingArtifactsInRoot(root *os.Root, sidecarRoot, relPosix, keptSuffix string, familySuffixes []string) error {
 	if len(familySuffixes) <= 1 {
 		return nil
 	}
-	root, err := openSidecarRoot(sidecarRoot, false, false)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	defer func() { _ = root.Close() }()
-
-	removed := false
-	var syncTargetDir string
 	for _, otherSuffix := range familySuffixes {
 		if otherSuffix == keptSuffix {
 			continue
@@ -647,26 +677,17 @@ func cleanupSiblingArtifacts(sidecarRoot, relPosix, keptSuffix string, familySuf
 		if err != nil {
 			return err
 		}
-		if err := root.Remove(relOther); err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
+		_ = root.Remove(relOther + artifactMetaSuffix)
+		if err := root.Remove(relOther); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
-		}
-		removed = true
-		syncTargetDir = filepath.Join(sidecarRoot, filepath.Dir(relOther))
-	}
-	if removed && durable {
-		if err := syncDir(syncTargetDir); err != nil {
-			return fmt.Errorf("fsync target directory after stale artifact cleanup: %w", err)
 		}
 	}
 	return nil
 }
 
-// DeletePhotoArtifact removes disposable per-photo artifact files matching key
-// strictly under <sidecarRoot>. Source photo folders and colocated files are
-// never modified. Reports whether any file was removed.
+// DeletePhotoArtifact removes disposable per-photo artifact files (and their
+// companion .meta.json files) matching key strictly under <sidecarRoot>.
+// Source photo folders and colocated files are never modified.
 func (s *Store) DeletePhotoArtifact(sidecarRoot, relPosix, key string) (bool, error) {
 	spec, ok := formats.ParsePhotoArtifactKey(key)
 	if !ok {
@@ -701,6 +722,7 @@ func (s *Store) DeletePhotoArtifact(sidecarRoot, relPosix, key string) (bool, er
 		if err != nil {
 			return deleted, err
 		}
+		_ = root.Remove(relTarget + artifactMetaSuffix)
 		if err := root.Remove(relTarget); err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				continue
@@ -719,9 +741,15 @@ func (s *Store) DeletePhotoArtifact(sidecarRoot, relPosix, key string) (bool, er
 }
 
 // ListPhotoArtifacts returns all valid per-photo artifacts present for an asset
-// under <sidecarRoot> (and read-only colocated fallbacks under <folderRoot>
-// when not overridden by a canonical sidecar file).
+// under <sidecarRoot> (and read-only colocated fallbacks under <folderRoot>).
 func (s *Store) ListPhotoArtifacts(folderRoot, sidecarRoot, relPosix string) ([]PhotoArtifactMeta, error) {
+	return s.ListPhotoArtifactsWithOptions(folderRoot, sidecarRoot, relPosix, PhotoArtifactReadOptions{})
+}
+
+// ListPhotoArtifactsWithOptions returns all valid, fresh per-photo artifacts
+// present for an asset under <sidecarRoot> (and read-only colocated fallbacks
+// under <folderRoot> when not overridden by a canonical sidecar file).
+func (s *Store) ListPhotoArtifactsWithOptions(folderRoot, sidecarRoot, relPosix string, opts PhotoArtifactReadOptions) ([]PhotoArtifactMeta, error) {
 	if _, err := SafeJoinRel(sidecarRoot, relPosix); err != nil {
 		return nil, err
 	}
@@ -775,17 +803,32 @@ func (s *Store) ListPhotoArtifacts(folderRoot, sidecarRoot, relPosix string) ([]
 				relEntry = filepath.Join(openRelDir, name)
 			}
 			limit := MaxPhotoArtifactBytesFor(spec)
-			f, info, err := safefile.OpenRegularInOSRoot(root, relEntry, limit)
-			if err != nil {
+
+			lockKey, lErr := photoArtifactLockKey(sidecarRoot, relPosix, spec)
+			if lErr != nil {
+				continue
+			}
+			lk := s.lockFor(lockKey)
+			lk.mu.RLock()
+			f, info, oErr := safefile.OpenRegularInOSRoot(root, relEntry, limit)
+			if oErr != nil {
+				lk.mu.RUnlock()
+				continue
+			}
+			mf, fresh := artifactFreshInRoot(root, relEntry, info, opts, colocated)
+			if !fresh {
+				_ = f.Close()
+				lk.mu.RUnlock()
 				continue
 			}
 			sum, vErr := validateArtifactFile(f, info, suffix, limit)
 			_ = f.Close()
+			lk.mu.RUnlock()
 			if vErr != nil {
 				continue
 			}
 			target := filepath.Join(rootDir, relEntry)
-			meta := buildArtifactMeta(spec, suffix, target, info, sum, colocated)
+			meta := buildArtifactMeta(spec, suffix, target, info, sum, mf, colocated)
 			byKey[meta.Key] = *meta
 		}
 	}
@@ -883,8 +926,8 @@ func (s *Store) ReadCubeBlob(sidecarRoot, sha256Hex string) ([]byte, *CubeBlobMe
 		return nil, nil, err
 	}
 	lk := s.lockFor("blob:cube:" + target)
-	lk.mu.Lock()
-	defer lk.mu.Unlock()
+	lk.mu.RLock()
+	defer lk.mu.RUnlock()
 
 	root, err := openSidecarRoot(sidecarRoot, false, false)
 	if err != nil {

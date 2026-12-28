@@ -179,19 +179,32 @@ func IsAuxChannelName(name string) bool {
 	return false
 }
 
-// IsSupportedFile returns true if filename has a supported image or RAW
-// extension and is not an excluded AppleDouble/hidden file, an edited-preview
-// artifact, an auxiliary channel sidecar, or a derived photo artifact.
-func IsSupportedFile(name string) bool {
-	if ShouldSkipName(name) || IsEditThumbnailName(name) || IsAuxChannelName(name) || IsPhotoArtifactName(name) {
-		return false
-	}
+// IsMediaExtension returns true if filename ends with a supported raster or
+// camera RAW extension, without applying hidden-file or sidecar exclusions.
+func IsMediaExtension(name string) bool {
 	ext := strings.ToLower(filepath.Ext(name))
 	if _, ok := rasterMIME[ext]; ok {
 		return true
 	}
 	_, ok := rawMIME[ext]
 	return ok
+}
+
+// IsSupportedFile returns true if filename has a supported image or RAW
+// extension and is not an excluded AppleDouble/hidden file, an edited-preview
+// artifact, or an auxiliary channel sidecar.
+//
+// Note: colocated derived photo artifacts such as "<photo>.denoised.dng" or
+// "<photo>.mask.jpg" are NOT excluded purely by filename suffix because user
+// photos can legitimately carry names like "Holiday.denoised.dng" or
+// "Costume.mask.jpg"; folder scanners exclude colocated artifacts only when
+// their exact sibling source photo exists in the same directory (see
+// PhotoArtifactSourceName).
+func IsSupportedFile(name string) bool {
+	if ShouldSkipName(name) || IsEditThumbnailName(name) || IsAuxChannelName(name) {
+		return false
+	}
+	return IsMediaExtension(name)
 }
 
 // IsRAW returns true if filename has a supported camera RAW extension.

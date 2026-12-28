@@ -49,7 +49,7 @@ func countMediaFiles(ctx context.Context, folders []config.FolderConfig) int {
 				}
 				return nil
 			}
-			if isSupported(name) {
+			if isSupported(name) && !isColocatedPhotoArtifact(filepath.Dir(p), name) {
 				total++
 			}
 			return nil
@@ -213,7 +213,7 @@ func (idx *Index) ScanFolder(ctx context.Context, fc config.FolderConfig) error 
 			}
 			return nil
 		}
-		if !isSupported(name) {
+		if !isSupported(name) || isColocatedPhotoArtifact(filepath.Dir(p), name) {
 			return nil
 		}
 		info, infoErr := d.Info()
@@ -585,6 +585,22 @@ func boolInt(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+// isColocatedPhotoArtifact reports whether name in dir is a colocated derived
+// photo artifact (such as "IMG_0001.ARW.denoised.dng" or
+// "IMG_0001.JPG.mask.sky.png") whose exact sibling source photo exists as a
+// regular file in the same directory. Standalone user photos named like
+// "Holiday.denoised.dng", "Costume.mask.jpg", or "IMG_0002.mask.party.jpg"
+// (or an orphaned "*.ARW.denoised.dng" without its source sibling) return false
+// so they are never hidden from the library.
+func isColocatedPhotoArtifact(dir, name string) bool {
+	sourceName, _, ok := formats.PhotoArtifactSourceName(name)
+	if !ok {
+		return false
+	}
+	info, err := os.Lstat(filepath.Join(dir, sourceName))
+	return err == nil && info.Mode().IsRegular()
 }
 
 // replaceKeywordsTx makes keywords the exact keyword set of assetID.

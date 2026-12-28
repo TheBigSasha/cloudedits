@@ -24,7 +24,7 @@ import (
 )
 
 type assetLock struct {
-	mu  sync.Mutex
+	mu  sync.RWMutex
 	gen uint64
 }
 
@@ -804,19 +804,61 @@ func canonicalStillHolds(sidecarRoot, canonical string, seen []byte) error {
 // WriteEditThumbnail atomically writes an edited preview JPEG to
 // <sidecarRoot>/<relPosix>.edit_thumbnail.jpg.
 func (s *Store) WriteEditThumbnail(sidecarRoot, relPosix string, jpegBytes []byte) (string, error) {
-	target, err := EditThumbnailPath(sidecarRoot, relPosix)
+	return s.WriteEditThumbnailForRevision(sidecarRoot, relPosix, jpegBytes, "")
+}
+
+// WriteEditThumbnailForRevision atomically writes an edited preview JPEG to
+// <sidecarRoot>/<relPosix>.edit_thumbnail.jpg and records sourceRevision so a
+// later replacement of the source photo invalidates the stale preview.
+func (s *Store) WriteEditThumbnailForRevision(sidecarRoot, relPosix string, jpegBytes []byte, sourceRevision string) (string, error) {
+	meta, err := s.WritePhotoArtifactWithOptions(sidecarRoot, relPosix, "edit_thumbnail.jpg", jpegBytes, PhotoArtifactWriteOptions{
+		SourceRevision: sourceRevision,
+	})
 	if err != nil {
 		return "", err
 	}
-	lk := s.lockFor(target)
-	lk.mu.Lock()
-	defer lk.mu.Unlock()
+	return meta.SourcePath, nil
+}
 
-	// A disposable, rebuildable preview: atomic, but not worth a flush.
-	if err := writeAtomic(sidecarRoot, target, jpegBytes, false); err != nil {
-		return "", err
+// IsEditThumbnailFresh reports whether <sidecarRoot>/<relPosix>.edit_thumbnail.jpg
+// exists as a valid regular JPEG and is not stale with respect to
+// (expectedSourceRev, sourceModTime).
+func (s *Store) IsEditThumbnailFresh(sidecarRoot, relPosix, expectedSourceRev string, sourceModTime time.Time) bool {
+	spec, ok := formats.ParsePhotoArtifactKey("edit_thumbnail.jpg")
+	if !ok {
+		return false
 	}
-	return target, nil
+	lockKey, err := photoArtifactLockKey(sidecarRoot, relPosix, spec)
+	if err != nil {
+		return false
+	}
+	target, err := EditThumbnailPath(sidecarRoot, relPosix)
+	if err != nil {
+		return false
+	}
+	rel, err := relWithinRoot(sidecarRoot, target)
+	if err != nil {
+		return false
+	}
+	lk := s.lockFor(lockKey)
+	lk.mu.RLock()
+	defer lk.mu.RUnlock()
+
+	root, err := openSidecarRoot(sidecarRoot, false, false)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = root.Close() }()
+
+	info, err := root.Lstat(rel)
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 {
+		return false
+	}
+	_, fresh := artifactFreshInRoot(root, rel, info, PhotoArtifactReadOptions{
+		SourceRevision: expectedSourceRev,
+		SourceModTime:  sourceModTime,
+	}, false)
+	return fresh
 }
 
 // auxChannelMagicMatchesSuffix verifies that data starts with the image
@@ -839,6 +881,13 @@ func auxChannelMagicMatchesSuffix(suffix string, data []byte) bool {
 // newest mtime if both exist). Returns os.ErrNotExist when no valid copy exists,
 // or ErrInvalidAuxChannel when channel is not allowed.
 func (s *Store) ReadAuxChannel(folderRoot, sidecarRoot, relPosix, channel string) ([]byte, string, error) {
+	return s.ReadAuxChannelWithOptions(folderRoot, sidecarRoot, relPosix, channel, PhotoArtifactReadOptions{})
+}
+
+// ReadAuxChannelWithOptions is ReadAuxChannel with source-revision freshness
+// validation so an auxiliary channel recorded for an older source photo is not
+// served after the photo is replaced.
+func (s *Store) ReadAuxChannelWithOptions(folderRoot, sidecarRoot, relPosix, channel string, opts PhotoArtifactReadOptions) ([]byte, string, error) {
 	lockKey, err := auxChannelLockKey(sidecarRoot, relPosix, channel)
 	if err != nil {
 		return nil, "", err
@@ -848,17 +897,17 @@ func (s *Store) ReadAuxChannel(folderRoot, sidecarRoot, relPosix, channel string
 		return nil, "", fmt.Errorf("%w: unsupported channel %q", ErrInvalidAuxChannel, channel)
 	}
 	lk := s.lockFor(lockKey)
-	lk.mu.Lock()
-	defer lk.mu.Unlock()
+	lk.mu.RLock()
+	defer lk.mu.RUnlock()
 
-	if data, src, err := readNewestAuxChannelUnderRoot(sidecarRoot, relPosix, suffixes); err == nil {
+	if data, src, err := readNewestAuxChannelUnderRoot(sidecarRoot, relPosix, suffixes, opts); err == nil {
 		return data, src, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, "", err
 	}
 
 	if folderRoot != "" {
-		if data, src, err := readNewestAuxChannelColocated(folderRoot, relPosix, suffixes); err == nil {
+		if data, src, err := readNewestAuxChannelColocated(folderRoot, relPosix, suffixes, opts); err == nil {
 			return data, src, nil
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return nil, "", err
@@ -870,7 +919,7 @@ func (s *Store) ReadAuxChannel(folderRoot, sidecarRoot, relPosix, channel string
 // readNewestAuxChannelUnderRoot scans all recognized format suffixes for a
 // channel strictly beneath sidecarRoot via os.Root, returning the valid regular
 // file with the newest ModTime (ties broken by suffixes slice order).
-func readNewestAuxChannelUnderRoot(sidecarRoot, relPosix string, suffixes []string) ([]byte, string, error) {
+func readNewestAuxChannelUnderRoot(sidecarRoot, relPosix string, suffixes []string, opts PhotoArtifactReadOptions) ([]byte, string, error) {
 	root, err := openSidecarRoot(sidecarRoot, false, false)
 	if err != nil {
 		return nil, "", err
@@ -898,6 +947,9 @@ func readNewestAuxChannelUnderRoot(sidecarRoot, relPosix string, suffixes []stri
 		if err != nil {
 			return nil, "", err
 		}
+		if _, fresh := artifactFreshInRoot(root, rel, info, opts, false); !fresh {
+			continue
+		}
 		if !found || info.ModTime().After(bestMod) {
 			bestData = data
 			bestPath = canonical
@@ -914,7 +966,7 @@ func readNewestAuxChannelUnderRoot(sidecarRoot, relPosix string, suffixes []stri
 // readNewestAuxChannelColocated scans read-only colocated auxiliary channel
 // files beside the source photo, returning the valid regular file with the
 // newest ModTime (ties broken by suffixes slice order).
-func readNewestAuxChannelColocated(folderRoot, relPosix string, suffixes []string) ([]byte, string, error) {
+func readNewestAuxChannelColocated(folderRoot, relPosix string, suffixes []string, opts PhotoArtifactReadOptions) ([]byte, string, error) {
 	var bestData []byte
 	var bestPath string
 	var bestMod time.Time
@@ -931,6 +983,9 @@ func readNewestAuxChannelColocated(folderRoot, relPosix string, suffixes []strin
 		}
 		if err != nil {
 			return nil, "", err
+		}
+		if opts.SourceRevision != "" && !opts.SourceModTime.IsZero() && info.ModTime().Before(opts.SourceModTime) {
+			continue
 		}
 		if !found || info.ModTime().After(bestMod) {
 			bestData = data
@@ -988,65 +1043,31 @@ func readAuxChannelFile(path, suffix string) ([]byte, os.FileInfo, error) {
 // any stale opposite-format sibling under the same asset-level channel lock.
 // Source photo folders are never modified.
 func (s *Store) WriteAuxChannel(sidecarRoot, relPosix, channel string, data []byte) (string, error) {
-	lockKey, err := auxChannelLockKey(sidecarRoot, relPosix, channel)
-	if err != nil {
+	return s.WriteAuxChannelForRevision(sidecarRoot, relPosix, channel, data, "")
+}
+
+// WriteAuxChannelForRevision is WriteAuxChannel with sourceRevision metadata
+// persisted atomically beside the channel file.
+func (s *Store) WriteAuxChannelForRevision(sidecarRoot, relPosix, channel string, data []byte, sourceRevision string) (string, error) {
+	if _, err := ValidateAuxChannel(channel); err != nil {
 		return "", err
 	}
-	suffix, _, ok := formats.AuxChannelSuffixForData(channel, data)
-	if len(data) > MaxAuxChannelBytes || !ok {
+	if len(data) > MaxAuxChannelBytes {
 		return "", fmt.Errorf("%w: auxiliary channel must be a JPEG or PNG of at most %d bytes", ErrUnsupportedAuxFormat, MaxAuxChannelBytes)
 	}
-	target, err := SafeJoinRel(sidecarRoot, relPosix+suffix)
+	if _, _, ok := formats.AuxChannelSuffixForData(channel, data); !ok {
+		return "", fmt.Errorf("%w: auxiliary channel must be a JPEG or PNG of at most %d bytes", ErrUnsupportedAuxFormat, MaxAuxChannelBytes)
+	}
+	meta, err := s.WritePhotoArtifactWithOptions(sidecarRoot, relPosix, channel, data, PhotoArtifactWriteOptions{
+		SourceRevision: sourceRevision,
+	})
 	if err != nil {
+		if errors.Is(err, ErrUnsupportedArtifactFormat) || errors.Is(err, ErrArtifactTooLarge) {
+			return "", fmt.Errorf("%w: auxiliary channel must be a JPEG or PNG of at most %d bytes", ErrUnsupportedAuxFormat, MaxAuxChannelBytes)
+		}
 		return "", err
 	}
-	allSuffixes, _ := formats.AuxChannelSuffixes(channel)
-
-	lk := s.lockFor(lockKey)
-	lk.mu.Lock()
-	defer lk.mu.Unlock()
-
-	if err := WriteAtomic(sidecarRoot, target, data); err != nil {
-		return "", err
-	}
-
-	// Clean up any stale opposite-format sibling (e.g. remove old .depth.png
-	// after committing .depth.jpg) strictly under os.Root.
-	root, err := openSidecarRoot(sidecarRoot, false, false)
-	if err != nil {
-		return target, err
-	}
-	defer func() { _ = root.Close() }()
-
-	removedSibling := false
-	var syncTargetDir string
-	for _, otherSuffix := range allSuffixes {
-		if otherSuffix == suffix {
-			continue
-		}
-		otherPath, err := SafeJoinRel(sidecarRoot, relPosix+otherSuffix)
-		if err != nil {
-			return target, err
-		}
-		relOther, err := relWithinRoot(sidecarRoot, otherPath)
-		if err != nil {
-			return target, err
-		}
-		if err := root.Remove(relOther); err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			return target, err
-		}
-		removedSibling = true
-		syncTargetDir = filepath.Join(sidecarRoot, filepath.Dir(relOther))
-	}
-	if removedSibling && durableWrites {
-		if err := syncDir(syncTargetDir); err != nil {
-			return target, fmt.Errorf("fsync target directory after stale format cleanup: %w", err)
-		}
-	}
-	return target, nil
+	return meta.SourcePath, nil
 }
 
 // DeleteAuxChannel removes all disposable format variants (e.g. .depth.jpg and
@@ -1086,6 +1107,7 @@ func (s *Store) DeleteAuxChannel(sidecarRoot, relPosix, channel string) (bool, e
 		if err != nil {
 			return deleted, err
 		}
+		_ = root.Remove(relTarget + artifactMetaSuffix)
 		if err := root.Remove(relTarget); err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				continue

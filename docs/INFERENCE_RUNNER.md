@@ -64,7 +64,10 @@ With a 10-second timeout. Exit code `0` with one JSON object on stdout:
       "id": "<assetId>",
       "inputPath": "/abs/path/to/original.arw",
       "outputPath": "/abs/path/.hdrtoys/.tmp/inference/inf_.../item-0.depth.png",
-      "artifactKey": "depth.png"
+      "artifactKey": "depth.png",
+      "sourceRevision": "a1b2c3d4e5f60718293a4b5c",
+      "sourceWidth": 6000,
+      "sourceHeight": 4000
     }
   ],
   "options": {
@@ -77,7 +80,7 @@ With a 10-second timeout. Exit code `0` with one JSON object on stdout:
 
 - Original source media at `inputPath` is strictly read-only.
 - The runner writes each result atomically to `outputPath` inside `stagingDir` and emits NDJSON progress events on stdout using the exact same protocol as `docs/EXPORT_RUNNER.md`:
-  - `{"event":"item_done","index":0}` — `cloudedits` verifies `outputPath` is a non-empty regular file within the artifact size limit with valid format magic bytes (`PNG`/`JPEG` for depth, `EXR`/`TIFF-DNG` for denoise), then commits it atomically into `<sidecarRoot>/<rel>.<artifactKey>`. Invalid or missing outputs mark the item `failed` without writing corrupt data.
+  - `{"event":"item_done","index":0}` — `cloudedits` verifies `outputPath` is a non-empty regular file within the artifact size limit with valid format magic bytes (`PNG`/`JPEG` for depth, `EXR`/`TIFF-DNG` for denoise), confirms the source photo's live revision still matches `sourceRevision`, and for `denoise` verifies the EXR/DNG header dimensions match the full-size source image (rejecting downscaled or header-less outputs; `options.maxEdge` is rejected with `422` for denoise jobs), then commits it atomically with its `.meta.json` revision record into `<sidecarRoot>/<rel>.<artifactKey>`. Invalid, stale, downscaled, or missing outputs mark the item `failed` without writing corrupt data.
   - `{"event":"item_failed","index":1,"error":"out of memory"}` — marks the item failed without aborting remaining items.
   - `{"event":"progress"}` — optional heartbeat forwarded to SSE subscribers.
   - `{"event":"finished"}` — job complete.

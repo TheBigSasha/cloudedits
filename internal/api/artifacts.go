@@ -11,8 +11,43 @@ import (
 	"strings"
 
 	"github.com/thebigsasha/cloudedits/internal/formats"
+	"github.com/thebigsasha/cloudedits/internal/index"
 	"github.com/thebigsasha/cloudedits/internal/sidecar"
+	"github.com/thebigsasha/cloudedits/internal/thumb"
 )
+
+var errSourceRevisionConflict = errors.New("source file revision changed")
+
+func liveSourceRevision(asset *index.Asset) (string, os.FileInfo, error) {
+	src, info, err := openSource(asset)
+	if err != nil {
+		return "", nil, err
+	}
+	defer func() { _ = src.Close() }()
+	rev, err := index.SourceRevisionOf(src, info)
+	if err != nil {
+		return "", nil, err
+	}
+	return rev, info, nil
+}
+
+func liveSourceDimensions(asset *index.Asset, liveRev string) (int, int) {
+	if liveRev == asset.SourceRevision && asset.Width > 0 && asset.Height > 0 {
+		return asset.Width, asset.Height
+	}
+	if asset.AbsPath == "" {
+		return asset.Width, asset.Height
+	}
+	probe := thumb.ProbeAsset(asset.AbsPath)
+	return probe.Width, probe.Height
+}
+
+func requestedSourceRevision(r *http.Request) string {
+	if v := strings.TrimSpace(r.Header.Get("X-HDRT-Source-Revision")); v != "" {
+		return v
+	}
+	return strings.TrimSpace(r.URL.Query().Get("revision"))
+}
 
 const (
 	// MaxDenoisedArtifactBytes caps uploaded denoised DNG/EXR artifacts (256 MiB).
@@ -70,33 +105,58 @@ func (s *Server) handleListAssetArtifacts(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	items, err := s.idx.Sidecars().ListPhotoArtifacts(asset.FolderRoot, asset.SidecarRoot, asset.RelPath)
+	liveRev, srcInfo, err := liveSourceRevision(asset)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "source file missing")
+		return
+	}
+	if want := requestedSourceRevision(r); want != "" && want != liveRev {
+		writeAPIError(w, http.StatusConflict, "source-revision-mismatch", "source photo has a different revision than requested")
+		return
+	}
+
+	readOpts := sidecar.PhotoArtifactReadOptions{
+		SourceRevision: liveRev,
+		SourceModTime:  srcInfo.ModTime(),
+	}
+	items, err := s.idx.Sidecars().ListPhotoArtifactsWithOptions(asset.FolderRoot, asset.SidecarRoot, asset.RelPath, readOpts)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	out := make([]map[string]any, 0, len(items))
 	for _, it := range items {
+		rev := it.SourceRevision
+		if rev == "" {
+			rev = liveRev
+		}
 		m := map[string]any{
-			"key":         it.Key,
-			"family":      it.Family,
-			"contentType": it.ContentType,
-			"bytes":       it.Bytes,
-			"etag":        it.ETag,
-			"updatedAt":   it.UpdatedAt,
-			"url":         s.assetArtifactURL(r, asset.ID, it.Key),
+			"key":            it.Key,
+			"family":         it.Family,
+			"contentType":    it.ContentType,
+			"bytes":          it.Bytes,
+			"etag":           it.ETag,
+			"sourceRevision": rev,
+			"updatedAt":      it.UpdatedAt,
+			"url":            s.assetArtifactURL(r, asset.ID, it.Key),
 		}
 		if it.MaskID != "" {
 			m["maskId"] = it.MaskID
+		}
+		if it.Width > 0 && it.Height > 0 {
+			m["width"] = it.Width
+			m["height"] = it.Height
 		}
 		if it.Colocated {
 			m["colocated"] = true
 		}
 		out = append(out, m)
 	}
+	w.Header().Set("X-HDRT-Source-Revision", liveRev)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"assetId":   asset.ID,
-		"artifacts": out,
+		"assetId":        asset.ID,
+		"sourceRevision": liveRev,
+		"artifacts":      out,
 	})
 }
 
@@ -116,7 +176,20 @@ func (s *Server) handleHeadAssetArtifact(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	meta, err := s.idx.Sidecars().StatPhotoArtifact(asset.FolderRoot, asset.SidecarRoot, asset.RelPath, key)
+	liveRev, srcInfo, err := liveSourceRevision(asset)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "source file missing")
+		return
+	}
+	if want := requestedSourceRevision(r); want != "" && want != liveRev {
+		writeAPIError(w, http.StatusConflict, "source-revision-mismatch", "source photo has a different revision than requested")
+		return
+	}
+
+	meta, err := s.idx.Sidecars().StatPhotoArtifactWithOptions(asset.FolderRoot, asset.SidecarRoot, asset.RelPath, key, sidecar.PhotoArtifactReadOptions{
+		SourceRevision: liveRev,
+		SourceModTime:  srcInfo.ModTime(),
+	})
 	if errors.Is(err, sidecar.ErrInvalidArtifact) {
 		writeError(w, http.StatusBadRequest, "invalid photo artifact key")
 		return
@@ -133,6 +206,7 @@ func (s *Server) handleHeadAssetArtifact(w http.ResponseWriter, r *http.Request)
 	w.Header().Set("ETag", meta.ETag)
 	w.Header().Set("Cache-Control", "private, max-age=3600")
 	w.Header().Set("X-HDRT-Artifact", meta.Key)
+	w.Header().Set("X-HDRT-Source-Revision", liveRev)
 	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("Content-Type", meta.ContentType)
 	w.Header().Set("Content-Length", strconv.FormatInt(meta.Bytes, 10))
@@ -159,7 +233,20 @@ func (s *Server) handleGetAssetArtifact(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	f, meta, err := s.idx.Sidecars().OpenPhotoArtifact(asset.FolderRoot, asset.SidecarRoot, asset.RelPath, key)
+	liveRev, srcInfo, err := liveSourceRevision(asset)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "source file missing")
+		return
+	}
+	if want := requestedSourceRevision(r); want != "" && want != liveRev {
+		writeAPIError(w, http.StatusConflict, "source-revision-mismatch", "source photo has a different revision than requested")
+		return
+	}
+
+	f, meta, err := s.idx.Sidecars().OpenPhotoArtifactWithOptions(asset.FolderRoot, asset.SidecarRoot, asset.RelPath, key, sidecar.PhotoArtifactReadOptions{
+		SourceRevision: liveRev,
+		SourceModTime:  srcInfo.ModTime(),
+	})
 	if errors.Is(err, sidecar.ErrInvalidArtifact) {
 		writeError(w, http.StatusBadRequest, "invalid photo artifact key")
 		return
@@ -174,13 +261,16 @@ func (s *Server) handleGetAssetArtifact(w http.ResponseWriter, r *http.Request) 
 	}
 	defer func() { _ = f.Close() }()
 
-	serveOpenedPhotoArtifact(w, r, f, meta)
+	serveOpenedPhotoArtifact(w, r, f, meta, liveRev)
 }
 
-func serveOpenedPhotoArtifact(w http.ResponseWriter, r *http.Request, f *os.File, meta *sidecar.PhotoArtifactMeta) {
+func serveOpenedPhotoArtifact(w http.ResponseWriter, r *http.Request, f *os.File, meta *sidecar.PhotoArtifactMeta, sourceRevision string) {
 	w.Header().Set("ETag", meta.ETag)
 	w.Header().Set("Cache-Control", "private, max-age=3600")
 	w.Header().Set("X-HDRT-Artifact", meta.Key)
+	if sourceRevision != "" {
+		w.Header().Set("X-HDRT-Source-Revision", sourceRevision)
+	}
 	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("Content-Type", meta.ContentType)
 	if ifNoneMatchMatches(r.Header.Get("If-None-Match"), meta.ETag) {
@@ -207,9 +297,39 @@ func (s *Server) handlePutAssetArtifact(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	liveRev, _, err := liveSourceRevision(asset)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "source file missing")
+		return
+	}
+	if want := requestedSourceRevision(r); want != "" && want != liveRev {
+		writeAPIError(w, http.StatusConflict, "source-revision-mismatch", "source photo has a different revision than requested")
+		return
+	}
+
+	writeOpts := sidecar.PhotoArtifactWriteOptions{
+		SourceRevision: liveRev,
+		Precommit: func() error {
+			curRev, _, rErr := liveSourceRevision(asset)
+			if rErr != nil {
+				return rErr
+			}
+			if curRev != liveRev {
+				return errSourceRevisionConflict
+			}
+			return nil
+		},
+	}
+	if spec.Family == formats.ArtifactFamilyDenoised {
+		srcW, srcH := liveSourceDimensions(asset, liveRev)
+		writeOpts.ExpectedWidth = srcW
+		writeOpts.ExpectedHeight = srcH
+		writeOpts.RequireFullSize = true
+	}
+
 	limit := sidecar.MaxPhotoArtifactBytesFor(spec)
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
-	meta, err := s.idx.Sidecars().WritePhotoArtifactStream(asset.SidecarRoot, asset.RelPath, key, r.Body)
+	meta, err := s.idx.Sidecars().WritePhotoArtifactStreamWithOptions(asset.SidecarRoot, asset.RelPath, key, r.Body, writeOpts)
 	if err != nil {
 		var maxErr *http.MaxBytesError
 		switch {
@@ -219,6 +339,12 @@ func (s *Server) handlePutAssetArtifact(w http.ResponseWriter, r *http.Request) 
 			writeError(w, http.StatusBadRequest, "invalid photo artifact key")
 		case errors.Is(err, sidecar.ErrUnsupportedArtifactFormat):
 			writeError(w, http.StatusUnsupportedMediaType, fmt.Sprintf("payload does not match artifact format %q", key))
+		case errors.Is(err, sidecar.ErrArtifactDimensionMismatch):
+			writeAPIError(w, http.StatusUnprocessableEntity, "denoised-dimension-mismatch", err.Error())
+		case errors.Is(err, errSourceRevisionConflict):
+			writeAPIError(w, http.StatusConflict, "source-revision-mismatch", "source photo changed while artifact was uploading")
+		case errors.Is(err, os.ErrNotExist):
+			writeError(w, http.StatusNotFound, "source file missing")
 		default:
 			writeError(w, http.StatusInternalServerError, err.Error())
 		}
@@ -231,19 +357,25 @@ func (s *Server) handlePutAssetArtifact(w http.ResponseWriter, r *http.Request) 
 
 	w.Header().Set("ETag", meta.ETag)
 	w.Header().Set("X-HDRT-Artifact", meta.Key)
+	w.Header().Set("X-HDRT-Source-Revision", liveRev)
 	resp := map[string]any{
-		"ok":          true,
-		"assetId":     asset.ID,
-		"artifact":    meta.Key,
-		"family":      meta.Family,
-		"bytes":       meta.Bytes,
-		"contentType": meta.ContentType,
-		"etag":        meta.ETag,
-		"updatedAt":   meta.UpdatedAt,
-		"url":         s.assetArtifactURL(r, asset.ID, meta.Key),
+		"ok":             true,
+		"assetId":        asset.ID,
+		"artifact":       meta.Key,
+		"family":         meta.Family,
+		"bytes":          meta.Bytes,
+		"contentType":    meta.ContentType,
+		"etag":           meta.ETag,
+		"sourceRevision": liveRev,
+		"updatedAt":      meta.UpdatedAt,
+		"url":            s.assetArtifactURL(r, asset.ID, meta.Key),
 	}
 	if meta.MaskID != "" {
 		resp["maskId"] = meta.MaskID
+	}
+	if meta.Width > 0 && meta.Height > 0 {
+		resp["width"] = meta.Width
+		resp["height"] = meta.Height
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

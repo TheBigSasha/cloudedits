@@ -13,6 +13,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -31,6 +33,7 @@ import (
 	"github.com/thebigsasha/cloudedits/internal/hlc"
 	"github.com/thebigsasha/cloudedits/internal/runstate"
 	"github.com/thebigsasha/cloudedits/internal/sidecar"
+	"github.com/thebigsasha/cloudedits/internal/thumb"
 )
 
 // Asset represents one indexed photo or RAW file.
@@ -1832,6 +1835,17 @@ func (idx *Index) ResetIndex(ctx context.Context) error {
 	idx.writeMu.Unlock()
 
 	return idx.ScanAll(ctx)
+}
+
+// SourceRevisionOf computes the source revision of an opened file, matching
+// the exact revision computed during folder scanning.
+func SourceRevisionOf(f *os.File, info fs.FileInfo) (string, error) {
+	prefix := make([]byte, thumb.SourcePrefixBytes)
+	n, err := f.ReadAt(prefix, 0)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", err
+	}
+	return computeSourceRevisionFromPrefix(info.Size(), info.ModTime().UTC().UnixNano(), prefix[:n]), nil
 }
 
 func computeSourceRevisionFromPrefix(size, mtimeNs int64, prefix []byte) string {

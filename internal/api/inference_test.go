@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/jpeg"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -19,6 +22,10 @@ import (
 )
 
 func writeMockInferenceRunner(t *testing.T, probeJSON string, sleepSec string, corruptOutput bool) []string {
+	return writeMockInferenceRunnerWithDims(t, probeJSON, sleepSec, corruptOutput, 0, 0)
+}
+
+func writeMockInferenceRunnerWithDims(t *testing.T, probeJSON string, sleepSec string, corruptOutput bool, forceW, forceH int) []string {
 	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("shell mock runner test runs on unix")
@@ -29,18 +36,26 @@ func writeMockInferenceRunner(t *testing.T, probeJSON string, sleepSec string, c
 	if corruptOutput {
 		corruptFlag = "True"
 	}
-	py := `#!/usr/bin/env python3
-import json, os, sys, time
-
-PROBE = ` + "`" + `
-` + "`" + `
-`
-	_ = py
 	scriptBody := "#!/usr/bin/env python3\n" +
-		"import json, os, sys, time\n\n" +
+		"import json, os, struct, sys, time\n\n" +
 		"PROBE_JSON = " + strconvQuote(probeJSON) + "\n" +
 		"SLEEP_SEC = " + sleepSec + "\n" +
-		"CORRUPT = " + corruptFlag + "\n\n" +
+		"CORRUPT = " + corruptFlag + "\n" +
+		"FORCE_W = " + strconvQuoteInt(forceW) + "\n" +
+		"FORCE_H = " + strconvQuoteInt(forceH) + "\n\n" +
+		"def build_exr(w, h, tag):\n" +
+		"    hdr = bytearray(b'\\x76\\x2f\\x31\\x01\\x02\\x00\\x00\\x00')\n" +
+		"    hdr += b'dataWindow\\x00box2i\\x00'\n" +
+		"    hdr += struct.pack('<Iiiii', 16, 0, 0, max(0, w - 1), max(0, h - 1))\n" +
+		"    hdr += b'\\x00' + tag\n" +
+		"    return bytes(hdr)\n\n" +
+		"def build_dng(w, h, tag):\n" +
+		"    hdr = bytearray(b'II')\n" +
+		"    hdr += struct.pack('<HIH', 42, 8, 2)\n" +
+		"    hdr += struct.pack('<HHII', 256, 4, 1, w)\n" +
+		"    hdr += struct.pack('<HHII', 257, 4, 1, h)\n" +
+		"    hdr += struct.pack('<I', 0) + tag\n" +
+		"    return bytes(hdr)\n\n" +
 		"if '--probe' in sys.argv:\n" +
 		"    if PROBE_JSON == '__FAIL__':\n" +
 		"        sys.stderr.write('model runtime unavailable\\n')\n" +
@@ -56,16 +71,19 @@ PROBE = ` + "`" + `
 		"            time.sleep(SLEEP_SEC)\n" +
 		"        out_path = a['outputPath']\n" +
 		"        key = a['artifactKey']\n" +
+		"        w = FORCE_W if FORCE_W > 0 else (a.get('sourceWidth') or 80)\n" +
+		"        h = FORCE_H if FORCE_H > 0 else (a.get('sourceHeight') or 60)\n" +
+		"        tag = a['id'].encode('utf-8')\n" +
 		"        if CORRUPT:\n" +
 		"            payload = b'CORRUPT-NOT-AN-IMAGE'\n" +
 		"        elif key.endswith('.png'):\n" +
-		"            payload = b'\\x89PNG\\r\\n\\x1a\\n\\x00\\x00\\x00\\rIHDR' + a['id'].encode('utf-8')\n" +
+		"            payload = b'\\x89PNG\\r\\n\\x1a\\n\\x00\\x00\\x00\\rIHDR' + tag\n" +
 		"        elif key.endswith('.jpg'):\n" +
-		"            payload = b'\\xff\\xd8\\xff\\xe0\\x00\\x06JFIF' + a['id'].encode('utf-8') + b'\\xff\\xd9'\n" +
+		"            payload = b'\\xff\\xd8\\xff\\xe0\\x00\\x06JFIF' + tag + b'\\xff\\xd9'\n" +
 		"        elif key.endswith('.exr'):\n" +
-		"            payload = b'\\x76\\x2f\\x31\\x01\\x02\\x00\\x00\\x00' + a['id'].encode('utf-8')\n" +
+		"            payload = build_exr(w, h, tag)\n" +
 		"        elif key.endswith('.dng'):\n" +
-		"            payload = b'II*\\x00\\x08\\x00\\x00\\x00' + a['id'].encode('utf-8')\n" +
+		"            payload = build_dng(w, h, tag)\n" +
 		"        else:\n" +
 		"            payload = b'unknown'\n" +
 		"        tmp = out_path + '.tmp'\n" +
@@ -81,6 +99,26 @@ PROBE = ` + "`" + `
 		t.Fatal(err)
 	}
 	return []string{"python3", script}
+}
+
+func strconvQuoteInt(v int) string {
+	b, _ := json.Marshal(v)
+	return string(b)
+}
+
+func testJPEGWithDims(t *testing.T, w, h int, c color.RGBA) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.SetRGBA(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 85}); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
 }
 
 func strconvQuote(s string) string {
@@ -165,8 +203,8 @@ func TestInferenceDepthAndDenoiseEndToEndLifecycle(t *testing.T) {
 	cmd := writeMockInferenceRunner(t, fullProbe, "0", false)
 	srv, idx, photosDir := newTestServerWithStorage(t, api.StorageOptions{InferenceCommand: cmd})
 
-	orig1 := minimalJPEGBytes(11)
-	orig2 := minimalJPEGBytes(22)
+	orig1 := testJPEGWithDims(t, 80, 60, color.RGBA{11, 22, 33, 255})
+	orig2 := testJPEGWithDims(t, 120, 90, color.RGBA{44, 55, 66, 255})
 	if err := os.WriteFile(filepath.Join(photosDir, "frame1.jpg"), orig1, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -326,7 +364,7 @@ func TestInferenceCancelAndCorruptOutputRejection(t *testing.T) {
 	// 1. Cancel a running inference job cleanly.
 	slowCmd := writeMockInferenceRunner(t, fullProbe, "5", false)
 	srv, idx, photosDir := newTestServerWithStorage(t, api.StorageOptions{InferenceCommand: slowCmd})
-	if err := os.WriteFile(filepath.Join(photosDir, "slow.jpg"), minimalJPEGBytes(7), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(photosDir, "slow.jpg"), testJPEGWithDims(t, 80, 60, color.RGBA{7, 8, 9, 255}), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := idx.ScanAll(context.Background()); err != nil {
@@ -436,5 +474,99 @@ func TestInferenceRestartHydrationAndPersistence(t *testing.T) {
 	done := doReq(t, srv2, http.MethodGet, "/inference/jobs/inf_done", nil, nil)
 	if done.Code != http.StatusOK || !strings.Contains(done.Body.String(), `"status":"completed"`) {
 		t.Fatalf("expected completed inference job persisted across restart: %d %s", done.Code, done.Body.String())
+	}
+}
+
+func TestInferenceDenoiseRejectsMaxEdgeAndReducedResolutionOutput(t *testing.T) {
+	fullProbe := `{"available":true,"gpu":{"available":true},"tasks":{"depth":{"available":true,"models":["d"],"outputFormats":["png"]},"denoise":{"available":true,"models":["n"],"outputFormats":["exr","dng"]}}}`
+
+	// 1. POST /inference/denoise with options.maxEdge > 0 is rejected with 422.
+	reducedRunner := writeMockInferenceRunnerWithDims(t, fullProbe, "0", false, 40, 30)
+	srv, idx, photosDir := newTestServerWithStorage(t, api.StorageOptions{InferenceCommand: reducedRunner})
+	if err := os.WriteFile(filepath.Join(photosDir, "hi.jpg"), testJPEGWithDims(t, 80, 60, color.RGBA{10, 20, 30, 255}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := idx.ScanAll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	assets, _, _ := idx.Range(context.Background(), index.Filter{}, 0, 5)
+
+	maxEdgeBody, _ := json.Marshal(map[string]any{
+		"assetId": assets[0].ID,
+		"options": map[string]any{"format": "exr", "maxEdge": 40},
+	})
+	rec := doReq(t, srv, http.MethodPost, "/inference/denoise", maxEdgeBody, map[string]string{"Content-Type": "application/json"})
+	if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), "denoise-requires-full-size") {
+		t.Fatalf("POST /inference/denoise with maxEdge: code=%d body=%s, want 422 denoise-requires-full-size", rec.Code, rec.Body.String())
+	}
+
+	// 2. A runner that writes a downscaled 40x30 EXR for an 80x60 photo fails the item and commits nothing.
+	denoiseBody, _ := json.Marshal(map[string]any{
+		"assetId": assets[0].ID,
+		"options": map[string]any{"format": "exr"},
+	})
+	rec = doReq(t, srv, http.MethodPost, "/inference/denoise", denoiseBody, map[string]string{"Content-Type": "application/json"})
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("POST /inference/denoise: %d %s", rec.Code, rec.Body.String())
+	}
+	var queued struct {
+		JobID string `json:"jobId"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &queued)
+
+	var final struct {
+		Status string `json:"status"`
+		Failed int    `json:"failed"`
+		Items  []struct {
+			Status string `json:"status"`
+			Error  string `json:"error"`
+		} `json:"items"`
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		poll := doReq(t, srv, http.MethodGet, "/inference/jobs/"+queued.JobID, nil, nil)
+		_ = json.Unmarshal(poll.Body.Bytes(), &final)
+		if final.Status == "completed" || final.Status == "failed" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if final.Status != "failed" || final.Failed != 1 || len(final.Items) != 1 || !strings.Contains(final.Items[0].Error, "dimensions") {
+		t.Fatalf("expected reduced-resolution denoise runner output to fail item with dimension error, got: %+v", final)
+	}
+	if head := doReq(t, srv, http.MethodHead, "/assets/"+assets[0].ID+"/artifacts/denoised.exr", nil, nil); head.Code != http.StatusNotFound {
+		t.Fatalf("downscaled denoised.exr must not be committed, HEAD=%d", head.Code)
+	}
+
+	// 3. Replacing the source photo mid-inference aborts commit so stale output is never attached to the new photo.
+	slowRunner := writeMockInferenceRunnerWithDims(t, fullProbe, "0.4", false, 80, 60)
+	srv.SetStorage(api.StorageOptions{InferenceCommand: slowRunner})
+	depthBody, _ := json.Marshal(map[string]any{
+		"assetId": assets[0].ID,
+		"options": map[string]any{"format": "png"},
+	})
+	rec = doReq(t, srv, http.MethodPost, "/inference/depth", depthBody, map[string]string{"Content-Type": "application/json"})
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("POST /inference/depth slow: %d %s", rec.Code, rec.Body.String())
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &queued)
+	time.Sleep(80 * time.Millisecond)
+	if err := os.WriteFile(filepath.Join(photosDir, "hi.jpg"), testJPEGWithDims(t, 100, 100, color.RGBA{99, 88, 77, 255}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		poll := doReq(t, srv, http.MethodGet, "/inference/jobs/"+queued.JobID, nil, nil)
+		_ = json.Unmarshal(poll.Body.Bytes(), &final)
+		if final.Status == "completed" || final.Status == "failed" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if final.Status != "failed" || final.Failed != 1 || !strings.Contains(final.Items[0].Error, "changed during inference") {
+		t.Fatalf("expected source replacement mid-inference to fail item, got: %+v", final)
+	}
+	if head := doReq(t, srv, http.MethodHead, "/assets/"+assets[0].ID+"/artifacts/depth.png", nil, nil); head.Code != http.StatusNotFound {
+		t.Fatalf("stale depth.png from replaced source must not be committed, HEAD=%d", head.Code)
 	}
 }

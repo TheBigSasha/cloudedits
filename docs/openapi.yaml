@@ -1743,10 +1743,14 @@ paths:
           description: Invalid or unsupported photo artifact key
         "404":
           description: Asset not found
+        "409":
+          description: Source photo has a different revision than requested or changed during upload
         "413":
           description: Payload exceeds artifact size limit
         "415":
           description: Payload magic bytes do not match requested artifact type
+        "422":
+          description: Denoised artifact header lacks valid dimensions or does not match full-size source resolution
     delete:
       summary: Delete a disposable per-photo artifact under .hdrtoys/ (never touches originals)
       security:
@@ -2388,6 +2392,8 @@ paths:
           description: Asset not found
         "409":
           description: Inference runner unconfigured, probe failed, or denoise task unavailable
+        "422":
+          description: Reduced-resolution denoise (maxEdge) is not permitted; denoise must run at full source resolution
   /inference/jobs:
     get:
       summary: List cloud inference jobs (optionally filtered by task and/or assetId)
