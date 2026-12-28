@@ -301,3 +301,53 @@ func TestIfMatchSatisfiedRules(t *testing.T) {
 		t.Fatal("mismatched or absent resource ETag must fail If-Match")
 	}
 }
+
+func TestFailedMaskMetadataCommitKeepsPaint(t *testing.T) {
+	store := NewStore()
+	dir := t.TempDir()
+	const rel = "photo.jpg"
+	const key = "mask.sky.png"
+	target := filepath.Join(dir, rel+"."+key)
+	if _, err := store.WritePhotoArtifact(dir, rel, key, testPNGBytes); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(target+artifactMetaSuffix, 0755); err != nil {
+		t.Fatal(err)
+	}
+	changed := append(bytes.Clone(testPNGBytes), 1)
+	_, err := store.WritePhotoArtifactWithOptions(dir, rel, key, changed, PhotoArtifactWriteOptions{SourceRevision: "next"})
+	if err == nil {
+		t.Fatal("metadata destination is a directory")
+	}
+	if got, err := os.ReadFile(target); err != nil || !bytes.Equal(got, testPNGBytes) {
+		t.Fatalf("failed replacement lost previous paint: %x, %v", got, err)
+	}
+}
+
+func TestRefusedPayloadRenameRestoresMetadata(t *testing.T) {
+	for _, prior := range []string{"", `{"sourceRevision":"old"}`} {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "photo.jpg.mask.sky.png")
+		meta := target + artifactMetaSuffix
+		if err := os.Mkdir(target, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if prior != "" {
+			if err := os.WriteFile(meta, []byte(prior), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_, err := NewStore().WritePhotoArtifactWithOptions(dir, "photo.jpg", "mask.sky.png", testPNGBytes, PhotoArtifactWriteOptions{SourceRevision: "next"})
+		if err == nil {
+			t.Fatal("payload destination is a directory")
+		}
+		got, err := os.ReadFile(meta)
+		if prior == "" && !os.IsNotExist(err) || prior != "" && (err != nil || string(got) != prior) {
+			t.Fatalf("expected previous metadata %q, got %q, %v", prior, got, err)
+		}
+		entries, err := os.ReadDir(filepath.Join(dir, ".tmp"))
+		if err != nil || len(entries) != 0 {
+			t.Fatalf("unexpected staging files %v, %v", entries, err)
+		}
+	}
+}
