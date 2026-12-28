@@ -18,7 +18,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/thebigsasha/cloudedits/internal/config"
 	"github.com/thebigsasha/cloudedits/internal/index"
+	"github.com/thebigsasha/cloudedits/internal/models"
 	"github.com/thebigsasha/cloudedits/internal/sidecar"
 )
 
@@ -38,13 +40,16 @@ type inferenceGPUInfo struct {
 }
 
 type inferenceTaskProbe struct {
-	Available     bool     `json:"available"`
-	Reason        string   `json:"reason,omitempty"`
-	Message       string   `json:"message,omitempty"`
-	Models        []string `json:"models"`
-	DefaultModel  string   `json:"defaultModel,omitempty"`
-	OutputFormats []string `json:"outputFormats"`
-	DefaultFormat string   `json:"defaultFormat,omitempty"`
+	Available       bool     `json:"available"`
+	Reason          string   `json:"reason,omitempty"`
+	Message         string   `json:"message,omitempty"`
+	Models          []string `json:"models"`
+	DefaultModel    string   `json:"defaultModel,omitempty"`
+	OutputFormats   []string `json:"outputFormats"`
+	DefaultFormat   string   `json:"defaultFormat,omitempty"`
+	SelectedModel   string   `json:"selectedModel,omitempty"`
+	Backend         string   `json:"backend,omitempty"`
+	InstalledModels []string `json:"installedModels,omitempty"`
 }
 
 type inferenceProbeResult struct {
@@ -855,8 +860,23 @@ func (s *Server) resolveInferenceProbe() ([]string, inferenceProbeState) {
 	}
 }
 
+func cloneModelsConfig(m *config.ModelsConfig) *config.ModelsConfig {
+	if m == nil {
+		return nil
+	}
+	cp := &config.ModelsConfig{ModelsDir: m.ModelsDir}
+	if len(m.Tasks) > 0 {
+		cp.Tasks = make(map[string]config.TaskModelConfig, len(m.Tasks))
+		for k, v := range m.Tasks {
+			cp.Tasks[k] = v
+		}
+	}
+	return cp
+}
+
 func (s *Server) inferenceCaps() map[string]any {
 	_, st := s.resolveInferenceProbe()
+	opts := s.storageOpts()
 	gpu := map[string]any{"available": st.gpu.Available}
 	if st.gpu.Adapter != "" {
 		gpu["adapter"] = st.gpu.Adapter
@@ -866,6 +886,29 @@ func (s *Server) inferenceCaps() map[string]any {
 	}
 	depth := st.tasks[inferenceTaskDepth]
 	denoise := st.tasks[inferenceTaskDenoise]
+	applyLocalModelMeta := func(taskName string, tp *inferenceTaskProbe, installed []models.InstalledModel) {
+		if opts.Models != nil && opts.Models.Tasks != nil {
+			if sel, ok := opts.Models.Tasks[taskName]; ok {
+				tp.SelectedModel = strings.TrimSpace(sel.Model)
+				tp.Backend = strings.TrimSpace(sel.Backend)
+			}
+		}
+		for _, m := range installed {
+			if string(m.Task) == taskName {
+				tp.InstalledModels = append(tp.InstalledModels, m.ID)
+			}
+		}
+	}
+	var installed []models.InstalledModel
+	if opts.DataDir != "" || (opts.Models != nil && strings.TrimSpace(opts.Models.ModelsDir) != "") {
+		configured := ""
+		if opts.Models != nil {
+			configured = opts.Models.ModelsDir
+		}
+		installed = models.ListInstalled(models.ResolveModelsDir(opts.DataDir, configured))
+	}
+	applyLocalModelMeta(inferenceTaskDepth, &depth, installed)
+	applyLocalModelMeta(inferenceTaskDenoise, &denoise, installed)
 	enabled := st.ok && (depth.Available || denoise.Available)
 
 	out := map[string]any{

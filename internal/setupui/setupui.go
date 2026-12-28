@@ -510,6 +510,8 @@ func newMux(sp StateProvider) *http.ServeMux {
 		})
 	})
 
+	(&modelsService{sp: sp}).registerRoutes(mux)
+
 	return mux
 }
 

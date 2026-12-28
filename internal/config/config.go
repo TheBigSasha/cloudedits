@@ -77,10 +77,74 @@ type Config struct {
 	// denoise inference jobs (see docs/INFERENCE_RUNNER.md). Empty disables
 	// dedicated inference unless ExportCommand advertises inference in --probe.
 	InferenceCommand []string `json:"inferenceCommand,omitempty"`
+	// Models stores optional local AI model directory and per-task selections
+	// (depth, denoise) using an extensible tasks/backend shape.
+	Models *ModelsConfig `json:"models,omitempty"`
 	// AutoUpdate controls whether `cloudedits serve` automatically checks for
 	// and applies signed/verified GitHub Releases in the background while
 	// preserving all local state. Nil defaults to true.
 	AutoUpdate *bool `json:"autoUpdate,omitempty"`
+}
+
+// TaskModelConfig defines the selected model and backend for one inference task.
+type TaskModelConfig struct {
+	Model   string `json:"model,omitempty"`
+	Backend string `json:"backend,omitempty"`
+}
+
+// ModelsConfig configures optional local model storage and per-task defaults.
+type ModelsConfig struct {
+	ModelsDir string                     `json:"modelsDir,omitempty"`
+	Tasks     map[string]TaskModelConfig `json:"tasks,omitempty"`
+}
+
+// EffectiveModelsDir returns the configured models directory or <dataDir>/models.
+func (c *Config) EffectiveModelsDir() string {
+	if c != nil && c.Models != nil && strings.TrimSpace(c.Models.ModelsDir) != "" {
+		return strings.TrimSpace(c.Models.ModelsDir)
+	}
+	dataDir := ""
+	if c != nil {
+		dataDir = c.DataDir
+	}
+	return filepath.Join(dataDir, "models")
+}
+
+// ModelSelection returns the stored model selection for task, if any.
+func (c *Config) ModelSelection(task string) TaskModelConfig {
+	if c == nil || c.Models == nil || c.Models.Tasks == nil {
+		return TaskModelConfig{}
+	}
+	return c.Models.Tasks[task]
+}
+
+// SetModelSelection stores the selected model and backend for task.
+func (c *Config) SetModelSelection(task, model, backend string) {
+	if c.Models == nil {
+		c.Models = &ModelsConfig{}
+	}
+	if c.Models.Tasks == nil {
+		c.Models.Tasks = map[string]TaskModelConfig{}
+	}
+	c.Models.Tasks[task] = TaskModelConfig{
+		Model:   strings.TrimSpace(model),
+		Backend: strings.TrimSpace(backend),
+	}
+}
+
+// CloneModels returns a deep copy of c.Models, or nil when unset.
+func (c *Config) CloneModels() *ModelsConfig {
+	if c == nil || c.Models == nil {
+		return nil
+	}
+	cp := &ModelsConfig{ModelsDir: c.Models.ModelsDir}
+	if len(c.Models.Tasks) > 0 {
+		cp.Tasks = make(map[string]TaskModelConfig, len(c.Models.Tasks))
+		for k, v := range c.Models.Tasks {
+			cp.Tasks[k] = v
+		}
+	}
+	return cp
 }
 
 // AutoUpdateEnabled reports whether background auto-updates are enabled.
