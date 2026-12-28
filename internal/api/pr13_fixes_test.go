@@ -390,6 +390,7 @@ func TestDenoisedRefusesUnknownSourceDimensionsAndRemeasuresOldDNGIndexRows(t *t
 	}{
 		{"shot.cr3", []byte{0x00, 0x00, 0x00, 0x18, 'f', 't', 'y', 'p', 'c', 'r', 'x', ' ', 0, 0, 0, 1}},
 		{"shot.raf", []byte("FUJIFILMCCD-RAW 0201FF00000000000000")},
+		{"preview-only.dng", sampleMultiIFDDNG(16, 9, 6000, 4000)[:62]},
 		{"shot.heic", []byte{0x00, 0x00, 0x00, 0x18, 'f', 't', 'y', 'p', 'h', 'e', 'i', 'c', 0, 0, 0, 0}},
 		{"shot.jxl", []byte{0xFF, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}},
 		{"shot.avif", []byte{0x00, 0x00, 0x00, 0x18, 'f', 't', 'y', 'p', 'a', 'v', 'i', 'f', 0, 0, 0, 0}},

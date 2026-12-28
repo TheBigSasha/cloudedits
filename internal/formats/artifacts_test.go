@@ -240,6 +240,11 @@ func TestParseEXRAndTIFFDimensions(t *testing.T) {
 	_ = binary.Write(&dng, binary.LittleEndian, uint32(0))
 
 	dngBytes := dng.Bytes()
+	// A truncated DNG can have a readable thumbnail but no usable full-resolution IFD.
+	preview := dngBytes[:subIFDOff]
+	if w, h, ok := ParseTIFFDimensions(bytes.NewReader(preview), int64(len(preview))); ok {
+		t.Fatalf("accepted reduced-only IFD as full size: %dx%d", w, h)
+	}
 	if w, h, ok := ParseTIFFDimensions(bytes.NewReader(dngBytes), int64(len(dngBytes))); !ok || w != 6000 || h != 4000 {
 		t.Fatalf("ParseTIFFDimensions(multi-IFD DNG) = (%d,%d,%v), want (6000,4000,true)", w, h, ok)
 	}

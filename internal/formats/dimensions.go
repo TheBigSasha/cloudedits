@@ -86,7 +86,7 @@ func ParseEXRDimensions(ra io.ReaderAt, size int64) (width, height int, ok bool)
 
 // ParseTIFFDimensions walks classic TIFF (42) and BigTIFF (43) IFDs (including
 // NextIFD chains and SubIFDs tag 0x014A) via ReadAt without decoding pixels.
-// It prefers the largest full-resolution IFD (NewSubfileType bit 0 clear) so
+// It requires a full-resolution IFD and takes the largest (NewSubfileType bit 0 clear) so
 // multi-IFD DNG/RAW files report full sensor resolution rather than an IFD0
 // preview thumbnail.
 func ParseTIFFDimensions(ra io.ReaderAt, size int64) (width, height int, ok bool) {
@@ -134,10 +134,7 @@ func ParseTIFFDimensions(ra io.ReaderAt, size int64) (width, height int, ok bool
 
 	queue := []uint64{firstIFD}
 	visited := make(map[uint64]bool, 8)
-	var (
-		bestFullW, bestFullH int
-		bestAnyW, bestAnyH   int
-	)
+	var bestFullW, bestFullH int
 
 	readAt := func(off uint64, length int) ([]byte, bool) {
 		if length <= 0 || off > uint64(size) || uint64(length) > uint64(size)-off {
@@ -239,9 +236,6 @@ func ParseTIFFDimensions(ra io.ReaderAt, size int64) (width, height int, ok bool
 		if w > 0 && h > 0 && w <= maxImageDimension && h <= maxImageDimension {
 			iw, ih := int(w), int(h)
 			area := int64(iw) * int64(ih)
-			if area > int64(bestAnyW)*int64(bestAnyH) {
-				bestAnyW, bestAnyH = iw, ih
-			}
 			isReduced := hasSubfileType && (subfileType&1 != 0)
 			if !isReduced && area > int64(bestFullW)*int64(bestFullH) {
 				bestFullW, bestFullH = iw, ih
@@ -273,9 +267,6 @@ func ParseTIFFDimensions(ra io.ReaderAt, size int64) (width, height int, ok bool
 
 	if bestFullW > 0 && bestFullH > 0 {
 		return bestFullW, bestFullH, true
-	}
-	if bestAnyW > 0 && bestAnyH > 0 {
-		return bestAnyW, bestAnyH, true
 	}
 	return 0, 0, false
 }
