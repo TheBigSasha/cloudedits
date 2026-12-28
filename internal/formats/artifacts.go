@@ -382,8 +382,20 @@ func PhotoArtifactSourceName(name string) (sourceName string, spec PhotoArtifact
 	return prefix, sp, true
 }
 
+func hasFixedArtifactSuffix(lowerBase string) bool {
+	for _, suffix := range fixedPhotoArtifactSuffixes {
+		if len(lowerBase) > len(suffix) && strings.HasSuffix(lowerBase, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
 func isArtifactOwnerFilename(name string) bool {
-	if name == "" || ShouldSkipName(name) || IsEditThumbnailName(name) || IsAuxChannelName(name) {
+	if name == "" || ShouldSkipName(name) {
+		return false
+	}
+	if hasFixedArtifactSuffix(strings.ToLower(filepath.Base(name))) {
 		return false
 	}
 	return IsMediaExtension(name)

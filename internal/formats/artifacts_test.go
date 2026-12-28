@@ -136,6 +136,9 @@ func TestPhotoArtifactScannerExclusion(t *testing.T) {
 		"scene.exr",
 		"portrait.jpg",
 		"Holiday.denoised.dng",
+		"Holiday.depth.jpg",
+		"Holiday.depth.png",
+		"Holiday.edit_thumbnail.jpg",
 		"Costume.mask.jpg",
 		"IMG_0002.mask.party.jpg",
 		"Portrait.denoised.exr",
@@ -241,11 +244,14 @@ func TestParseEXRAndTIFFDimensions(t *testing.T) {
 		t.Fatalf("ParseTIFFDimensions(multi-IFD DNG) = (%d,%d,%v), want (6000,4000,true)", w, h, ok)
 	}
 
-	// DimensionsMatchFullSize checks.
+	// DimensionsMatchFullSize checks: exact/transposed match, reduced/zero/unknown rejected.
 	if !DimensionsMatchFullSize(800, 600, 800, 600) || !DimensionsMatchFullSize(600, 800, 800, 600) {
 		t.Fatal("exact and transposed full-size dimensions must match")
 	}
 	if DimensionsMatchFullSize(400, 300, 800, 600) || DimensionsMatchFullSize(799, 600, 800, 600) || DimensionsMatchFullSize(0, 0, 800, 600) {
 		t.Fatal("reduced or zero dimensions must be rejected")
+	}
+	if DimensionsMatchFullSize(16, 9, 0, 0) || DimensionsMatchFullSize(800, 600, 0, 600) || DimensionsMatchFullSize(800, 600, 800, 0) {
+		t.Fatal("unknown source dimensions must be rejected")
 	}
 }

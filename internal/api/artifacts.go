@@ -9,6 +9,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/thebigsasha/cloudedits/internal/formats"
 	"github.com/thebigsasha/cloudedits/internal/index"
@@ -17,6 +18,35 @@ import (
 )
 
 var errSourceRevisionConflict = errors.New("source file revision changed")
+
+type sourceRevisionConflictError struct {
+	CurrentRevision string
+}
+
+func (e *sourceRevisionConflictError) Error() string {
+	return errSourceRevisionConflict.Error()
+}
+
+func (e *sourceRevisionConflictError) Unwrap() error {
+	return errSourceRevisionConflict
+}
+
+func writeSourceRevisionConflict(w http.ResponseWriter, liveRev, msg string) {
+	if liveRev != "" {
+		w.Header().Set("X-HDRT-Source-Revision", liveRev)
+	}
+	writeAPIError(w, http.StatusConflict, "source-revision-mismatch", msg)
+}
+
+func writePreconditionFailed(w http.ResponseWriter, liveRev, currentETag, msg string) {
+	if currentETag != "" {
+		w.Header().Set("ETag", currentETag)
+	}
+	if liveRev != "" {
+		w.Header().Set("X-HDRT-Source-Revision", liveRev)
+	}
+	writeAPIError(w, http.StatusPreconditionFailed, "precondition-failed", msg)
+}
 
 func liveSourceRevision(asset *index.Asset) (string, os.FileInfo, error) {
 	src, info, err := openSource(asset)
@@ -31,15 +61,66 @@ func liveSourceRevision(asset *index.Asset) (string, os.FileInfo, error) {
 	return rev, info, nil
 }
 
-func liveSourceDimensions(asset *index.Asset, liveRev string) (int, int) {
-	if liveRev == asset.SourceRevision && asset.Width > 0 && asset.Height > 0 {
-		return asset.Width, asset.Height
+func liveSourceRevisionAndHash(asset *index.Asset) (rev, contentHash string, info os.FileInfo, err error) {
+	src, info, err := openSource(asset)
+	if err != nil {
+		return "", "", nil, err
 	}
-	if asset.AbsPath == "" {
-		return asset.Width, asset.Height
+	defer func() { _ = src.Close() }()
+	rev, err = index.SourceRevisionOf(src, info)
+	if err != nil {
+		return "", "", nil, err
 	}
-	probe := thumb.ProbeAsset(asset.AbsPath)
-	return probe.Width, probe.Height
+	contentHash, err = index.SourceContentHashOf(src, info.Size())
+	if err != nil {
+		return "", "", nil, err
+	}
+	return rev, contentHash, info, nil
+}
+
+func liveSourceContentHashFn(asset *index.Asset) func() (string, error) {
+	var (
+		once sync.Once
+		hash string
+		err  error
+	)
+	return func() (string, error) {
+		once.Do(func() {
+			src, info, oErr := openSource(asset)
+			if oErr != nil {
+				err = oErr
+				return
+			}
+			defer func() { _ = src.Close() }()
+			hash, err = index.SourceContentHashOf(src, info.Size())
+		})
+		return hash, err
+	}
+}
+
+func liveSourceReadOptions(asset *index.Asset, liveRev string, srcInfo os.FileInfo) sidecar.PhotoArtifactReadOptions {
+	return sidecar.PhotoArtifactReadOptions{
+		SourceRevision:    liveRev,
+		SourceModTime:     srcInfo.ModTime(),
+		SourceContentHash: liveSourceContentHashFn(asset),
+	}
+}
+
+// liveSourceDimensions always measures dimensions directly from the live source
+// file headers (EXR dataWindow, full-res TIFF/DNG SubIFD, or raster config) so
+// pre-PR13 index rows that cached DNG IFD0 preview dimensions (e.g. 256x171 of
+// 6000x4000) are never trusted as full-size denoise targets.
+func liveSourceDimensions(asset *index.Asset) (int, int) {
+	src, _, err := openSource(asset)
+	if err == nil {
+		defer func() { _ = src.Close() }()
+		return thumb.ProbeFileDimensions(src)
+	}
+	if asset.AbsPath != "" {
+		w, h, _ := thumb.ProbeImageHeader(asset.AbsPath)
+		return w, h
+	}
+	return 0, 0
 }
 
 func requestedSourceRevision(r *http.Request) string {
@@ -111,14 +192,11 @@ func (s *Server) handleListAssetArtifacts(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if want := requestedSourceRevision(r); want != "" && want != liveRev {
-		writeAPIError(w, http.StatusConflict, "source-revision-mismatch", "source photo has a different revision than requested")
+		writeSourceRevisionConflict(w, liveRev, "source photo has a different revision than requested")
 		return
 	}
 
-	readOpts := sidecar.PhotoArtifactReadOptions{
-		SourceRevision: liveRev,
-		SourceModTime:  srcInfo.ModTime(),
-	}
+	readOpts := liveSourceReadOptions(asset, liveRev, srcInfo)
 	items, err := s.idx.Sidecars().ListPhotoArtifactsWithOptions(asset.FolderRoot, asset.SidecarRoot, asset.RelPath, readOpts)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -182,14 +260,11 @@ func (s *Server) handleHeadAssetArtifact(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if want := requestedSourceRevision(r); want != "" && want != liveRev {
-		writeAPIError(w, http.StatusConflict, "source-revision-mismatch", "source photo has a different revision than requested")
+		writeSourceRevisionConflict(w, liveRev, "source photo has a different revision than requested")
 		return
 	}
 
-	meta, err := s.idx.Sidecars().StatPhotoArtifactWithOptions(asset.FolderRoot, asset.SidecarRoot, asset.RelPath, key, sidecar.PhotoArtifactReadOptions{
-		SourceRevision: liveRev,
-		SourceModTime:  srcInfo.ModTime(),
-	})
+	meta, err := s.idx.Sidecars().StatPhotoArtifactWithOptions(asset.FolderRoot, asset.SidecarRoot, asset.RelPath, key, liveSourceReadOptions(asset, liveRev, srcInfo))
 	if errors.Is(err, sidecar.ErrInvalidArtifact) {
 		writeError(w, http.StatusBadRequest, "invalid photo artifact key")
 		return
@@ -239,14 +314,11 @@ func (s *Server) handleGetAssetArtifact(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if want := requestedSourceRevision(r); want != "" && want != liveRev {
-		writeAPIError(w, http.StatusConflict, "source-revision-mismatch", "source photo has a different revision than requested")
+		writeSourceRevisionConflict(w, liveRev, "source photo has a different revision than requested")
 		return
 	}
 
-	f, meta, err := s.idx.Sidecars().OpenPhotoArtifactWithOptions(asset.FolderRoot, asset.SidecarRoot, asset.RelPath, key, sidecar.PhotoArtifactReadOptions{
-		SourceRevision: liveRev,
-		SourceModTime:  srcInfo.ModTime(),
-	})
+	f, meta, err := s.idx.Sidecars().OpenPhotoArtifactWithOptions(asset.FolderRoot, asset.SidecarRoot, asset.RelPath, key, liveSourceReadOptions(asset, liveRev, srcInfo))
 	if errors.Is(err, sidecar.ErrInvalidArtifact) {
 		writeError(w, http.StatusBadRequest, "invalid photo artifact key")
 		return
@@ -297,31 +369,39 @@ func (s *Server) handlePutAssetArtifact(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	liveRev, _, err := liveSourceRevision(asset)
+	liveRev, liveHash, srcInfo, err := liveSourceRevisionAndHash(asset)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "source file missing")
 		return
 	}
 	if want := requestedSourceRevision(r); want != "" && want != liveRev {
-		writeAPIError(w, http.StatusConflict, "source-revision-mismatch", "source photo has a different revision than requested")
+		writeSourceRevisionConflict(w, liveRev, "source photo has a different revision than requested")
 		return
 	}
 
 	writeOpts := sidecar.PhotoArtifactWriteOptions{
-		SourceRevision: liveRev,
+		SourceRevision:    liveRev,
+		SourceContentHash: liveHash,
+		IfMatch:           r.Header.Get("If-Match"),
+		FolderRoot:        asset.FolderRoot,
+		ReadOptions: sidecar.PhotoArtifactReadOptions{
+			SourceRevision:    liveRev,
+			SourceModTime:     srcInfo.ModTime(),
+			SourceContentHash: func() (string, error) { return liveHash, nil },
+		},
 		Precommit: func() error {
 			curRev, _, rErr := liveSourceRevision(asset)
 			if rErr != nil {
 				return rErr
 			}
 			if curRev != liveRev {
-				return errSourceRevisionConflict
+				return &sourceRevisionConflictError{CurrentRevision: curRev}
 			}
 			return nil
 		},
 	}
 	if spec.Family == formats.ArtifactFamilyDenoised {
-		srcW, srcH := liveSourceDimensions(asset, liveRev)
+		srcW, srcH := liveSourceDimensions(asset)
 		writeOpts.ExpectedWidth = srcW
 		writeOpts.ExpectedHeight = srcH
 		writeOpts.RequireFullSize = true
@@ -331,7 +411,11 @@ func (s *Server) handlePutAssetArtifact(w http.ResponseWriter, r *http.Request) 
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	meta, err := s.idx.Sidecars().WritePhotoArtifactStreamWithOptions(asset.SidecarRoot, asset.RelPath, key, r.Body, writeOpts)
 	if err != nil {
-		var maxErr *http.MaxBytesError
+		var (
+			maxErr  *http.MaxBytesError
+			preErr  *sidecar.PreconditionFailedError
+			revConf *sourceRevisionConflictError
+		)
 		switch {
 		case errors.As(err, &maxErr), errors.Is(err, sidecar.ErrArtifactTooLarge):
 			writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("photo artifact %q exceeds %d bytes", key, limit))
@@ -341,8 +425,12 @@ func (s *Server) handlePutAssetArtifact(w http.ResponseWriter, r *http.Request) 
 			writeError(w, http.StatusUnsupportedMediaType, fmt.Sprintf("payload does not match artifact format %q", key))
 		case errors.Is(err, sidecar.ErrArtifactDimensionMismatch):
 			writeAPIError(w, http.StatusUnprocessableEntity, "denoised-dimension-mismatch", err.Error())
+		case errors.As(err, &preErr):
+			writePreconditionFailed(w, liveRev, preErr.CurrentETag, "artifact changed since it was read")
+		case errors.As(err, &revConf):
+			writeSourceRevisionConflict(w, revConf.CurrentRevision, "source photo changed while artifact was uploading")
 		case errors.Is(err, errSourceRevisionConflict):
-			writeAPIError(w, http.StatusConflict, "source-revision-mismatch", "source photo changed while artifact was uploading")
+			writeSourceRevisionConflict(w, liveRev, "source photo changed while artifact was uploading")
 		case errors.Is(err, os.ErrNotExist):
 			writeError(w, http.StatusNotFound, "source file missing")
 		default:
@@ -397,9 +485,23 @@ func (s *Server) handleDeleteAssetArtifact(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	deleted, err := s.idx.Sidecars().DeletePhotoArtifact(asset.SidecarRoot, asset.RelPath, key)
+	var delOpts sidecar.PhotoArtifactDeleteOptions
+	var liveRev string
+	if ifMatch := strings.TrimSpace(r.Header.Get("If-Match")); ifMatch != "" {
+		delOpts.IfMatch = ifMatch
+		if rev, srcInfo, rErr := liveSourceRevision(asset); rErr == nil {
+			liveRev = rev
+			delOpts.ReadOptions = liveSourceReadOptions(asset, rev, srcInfo)
+		}
+	}
+	deleted, err := s.idx.Sidecars().DeletePhotoArtifactWithOptions(asset.FolderRoot, asset.SidecarRoot, asset.RelPath, key, delOpts)
 	if errors.Is(err, sidecar.ErrInvalidArtifact) {
 		writeError(w, http.StatusBadRequest, "invalid photo artifact key")
+		return
+	}
+	var preErr *sidecar.PreconditionFailedError
+	if errors.As(err, &preErr) {
+		writePreconditionFailed(w, liveRev, preErr.CurrentETag, "artifact changed since it was read")
 		return
 	}
 	if err != nil {

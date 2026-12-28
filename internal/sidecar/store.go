@@ -369,7 +369,7 @@ func EditThumbnailStamps(sidecarRoot string) map[string]int64 {
 		if d.IsDir() {
 			if p != sidecarRoot && filepath.Dir(p) == sidecarRoot {
 				switch d.Name() {
-				case ".tmp", ".quarantine", "renders", "blobs", "exports", "presets", "inference":
+				case ".tmp", ".quarantine", "renders":
 					return filepath.SkipDir
 				}
 			}
@@ -811,9 +811,16 @@ func (s *Store) WriteEditThumbnail(sidecarRoot, relPosix string, jpegBytes []byt
 // <sidecarRoot>/<relPosix>.edit_thumbnail.jpg and records sourceRevision so a
 // later replacement of the source photo invalidates the stale preview.
 func (s *Store) WriteEditThumbnailForRevision(sidecarRoot, relPosix string, jpegBytes []byte, sourceRevision string) (string, error) {
-	meta, err := s.WritePhotoArtifactWithOptions(sidecarRoot, relPosix, "edit_thumbnail.jpg", jpegBytes, PhotoArtifactWriteOptions{
+	return s.WriteEditThumbnailWithOptions(sidecarRoot, relPosix, jpegBytes, PhotoArtifactWriteOptions{
 		SourceRevision: sourceRevision,
 	})
+}
+
+// WriteEditThumbnailWithOptions atomically writes an edited preview JPEG with
+// full PhotoArtifactWriteOptions (source revision, content hash, If-Match, and
+// precommit guard).
+func (s *Store) WriteEditThumbnailWithOptions(sidecarRoot, relPosix string, jpegBytes []byte, opts PhotoArtifactWriteOptions) (string, error) {
+	meta, err := s.WritePhotoArtifactWithOptions(sidecarRoot, relPosix, "edit_thumbnail.jpg", jpegBytes, opts)
 	if err != nil {
 		return "", err
 	}
@@ -824,6 +831,16 @@ func (s *Store) WriteEditThumbnailForRevision(sidecarRoot, relPosix string, jpeg
 // exists as a valid regular JPEG and is not stale with respect to
 // (expectedSourceRev, sourceModTime).
 func (s *Store) IsEditThumbnailFresh(sidecarRoot, relPosix, expectedSourceRev string, sourceModTime time.Time) bool {
+	return s.IsEditThumbnailFreshWithOptions(sidecarRoot, relPosix, PhotoArtifactReadOptions{
+		SourceRevision: expectedSourceRev,
+		SourceModTime:  sourceModTime,
+	})
+}
+
+// IsEditThumbnailFreshWithOptions reports whether
+// <sidecarRoot>/<relPosix>.edit_thumbnail.jpg exists as a valid regular file
+// and is fresh with respect to opts (including mtime-only content hash match).
+func (s *Store) IsEditThumbnailFreshWithOptions(sidecarRoot, relPosix string, opts PhotoArtifactReadOptions) bool {
 	spec, ok := formats.ParsePhotoArtifactKey("edit_thumbnail.jpg")
 	if !ok {
 		return false
@@ -854,10 +871,7 @@ func (s *Store) IsEditThumbnailFresh(sidecarRoot, relPosix, expectedSourceRev st
 	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 {
 		return false
 	}
-	_, fresh := artifactFreshInRoot(root, rel, info, PhotoArtifactReadOptions{
-		SourceRevision: expectedSourceRev,
-		SourceModTime:  sourceModTime,
-	}, false)
+	_, fresh := artifactFreshInRoot(root, rel, spec, info, opts, false)
 	return fresh
 }
 
@@ -947,7 +961,8 @@ func readNewestAuxChannelUnderRoot(sidecarRoot, relPosix string, suffixes []stri
 		if err != nil {
 			return nil, "", err
 		}
-		if _, fresh := artifactFreshInRoot(root, rel, info, opts, false); !fresh {
+		spec, _ := formats.ParsePhotoArtifactSuffix(suffix)
+		if _, fresh := artifactFreshInRoot(root, rel, spec, info, opts, false); !fresh {
 			continue
 		}
 		if !found || info.ModTime().After(bestMod) {
@@ -1049,6 +1064,15 @@ func (s *Store) WriteAuxChannel(sidecarRoot, relPosix, channel string, data []by
 // WriteAuxChannelForRevision is WriteAuxChannel with sourceRevision metadata
 // persisted atomically beside the channel file.
 func (s *Store) WriteAuxChannelForRevision(sidecarRoot, relPosix, channel string, data []byte, sourceRevision string) (string, error) {
+	return s.WriteAuxChannelWithOptions(sidecarRoot, relPosix, channel, data, PhotoArtifactWriteOptions{
+		SourceRevision: sourceRevision,
+	})
+}
+
+// WriteAuxChannelWithOptions is WriteAuxChannel with full
+// PhotoArtifactWriteOptions (source revision, content hash, If-Match, and
+// precommit guard).
+func (s *Store) WriteAuxChannelWithOptions(sidecarRoot, relPosix, channel string, data []byte, opts PhotoArtifactWriteOptions) (string, error) {
 	if _, err := ValidateAuxChannel(channel); err != nil {
 		return "", err
 	}
@@ -1058,9 +1082,7 @@ func (s *Store) WriteAuxChannelForRevision(sidecarRoot, relPosix, channel string
 	if _, _, ok := formats.AuxChannelSuffixForData(channel, data); !ok {
 		return "", fmt.Errorf("%w: auxiliary channel must be a JPEG or PNG of at most %d bytes", ErrUnsupportedAuxFormat, MaxAuxChannelBytes)
 	}
-	meta, err := s.WritePhotoArtifactWithOptions(sidecarRoot, relPosix, channel, data, PhotoArtifactWriteOptions{
-		SourceRevision: sourceRevision,
-	})
+	meta, err := s.WritePhotoArtifactWithOptions(sidecarRoot, relPosix, channel, data, opts)
 	if err != nil {
 		if errors.Is(err, ErrUnsupportedArtifactFormat) || errors.Is(err, ErrArtifactTooLarge) {
 			return "", fmt.Errorf("%w: auxiliary channel must be a JPEG or PNG of at most %d bytes", ErrUnsupportedAuxFormat, MaxAuxChannelBytes)

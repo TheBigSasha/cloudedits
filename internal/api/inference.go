@@ -119,13 +119,14 @@ type inferenceItemStatus struct {
 }
 
 type inferenceItemRuntime struct {
-	folderRoot     string
-	sidecarRoot    string
-	relPath        string
-	stagedPath     string
-	sourceRevision string
-	sourceWidth    int
-	sourceHeight   int
+	folderRoot        string
+	sidecarRoot       string
+	relPath           string
+	stagedPath        string
+	sourceRevision    string
+	sourceContentHash string
+	sourceWidth       int
+	sourceHeight      int
 }
 
 type inferenceJobStatus struct {
@@ -147,29 +148,31 @@ type inferenceJobStatus struct {
 }
 
 type inferenceJob struct {
-	mu                sync.Mutex
-	id                string
-	task              string
-	status            string
-	total             int
-	completed         int
-	failed            int
-	bytesWritten      int64
-	megapixelsWritten float64
-	options           inferenceManifestOptions
-	persistedTP       exportThroughput
-	hasPersistedTP    bool
-	createdAt         time.Time
-	startedAt         time.Time
-	finishedAt        time.Time
-	stagingDir        string
-	manifestPath      string
-	errMsg            string
-	items             []inferenceItemStatus
-	runtimeItems      []inferenceItemRuntime
-	cancelled         bool
-	cmd               *exec.Cmd
-	subs              map[chan exportEvent]struct{}
+	mu                 sync.Mutex
+	id                 string
+	task               string
+	status             string
+	total              int
+	completed          int
+	failed             int
+	bytesWritten       int64
+	megapixelsWritten  float64
+	options            inferenceManifestOptions
+	persistedTP        exportThroughput
+	hasPersistedTP     bool
+	createdAt          time.Time
+	startedAt          time.Time
+	finishedAt         time.Time
+	stagingSidecarRoot string
+	stagingRel         string
+	stagingDir         string
+	manifestPath       string
+	errMsg             string
+	items              []inferenceItemStatus
+	runtimeItems       []inferenceItemRuntime
+	cancelled          bool
+	cmd                *exec.Cmd
+	subs               map[chan exportEvent]struct{}
 }
 
 func (j *inferenceJob) terminal() bool {
@@ -392,7 +395,15 @@ func (j *inferenceJob) cancel() {
 	}
 	j.cancelled = true
 	c := j.cmd
+	queuedCleanup := c == nil && j.status == exportStatusQueued
+	stagingRoot := j.stagingSidecarRoot
+	stagingRel := j.stagingRel
+	stagingDir := j.stagingDir
 	j.mu.Unlock()
+
+	if queuedCleanup {
+		removeInferenceStagingDir(stagingRoot, stagingRel, stagingDir)
+	}
 
 	if c != nil && c.Process != nil {
 		p := c.Process
@@ -726,10 +737,67 @@ func (s *Server) persistInferenceJob(job *inferenceJob) {
 	_ = s.idx.SaveInferenceJob(context.Background(), rec)
 }
 
+func removeInferenceStagingDir(sidecarRoot, stagingRel, stagingDir string) {
+	if sidecarRoot != "" && stagingRel != "" {
+		if root, err := os.OpenRoot(sidecarRoot); err == nil {
+			_ = root.RemoveAll(stagingRel)
+			_ = root.Close()
+			return
+		}
+	}
+	if stagingDir != "" {
+		_ = os.RemoveAll(stagingDir)
+	}
+}
+
+// sweepOrphanedInferenceStaging removes all orphaned staging directories under
+// <sidecarRoot>/.tmp/inference/ across every configured folder on startup.
+// Because this runs during Server initialization before any inference job can
+// be created in this process, every directory present there is an orphan from
+// a killed or crashed prior process.
+func (s *Server) sweepOrphanedInferenceStaging() {
+	if s.idx == nil {
+		return
+	}
+	seenRoots := map[string]struct{}{}
+	relBase := filepath.FromSlash(inferenceStagingRelBase)
+	for _, f := range s.idx.Folders() {
+		sidecarRoot, err := s.idx.SidecarRootFor(f.ID)
+		if err != nil || sidecarRoot == "" {
+			continue
+		}
+		if _, dup := seenRoots[sidecarRoot]; dup {
+			continue
+		}
+		seenRoots[sidecarRoot] = struct{}{}
+
+		info, lErr := os.Lstat(sidecarRoot)
+		if lErr != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			continue
+		}
+		root, oErr := os.OpenRoot(sidecarRoot)
+		if oErr != nil {
+			continue
+		}
+		d, dErr := root.Open(relBase)
+		if dErr == nil {
+			entries, rErr := d.ReadDir(-1)
+			_ = d.Close()
+			if rErr == nil {
+				for _, e := range entries {
+					_ = root.RemoveAll(filepath.Join(relBase, e.Name()))
+				}
+			}
+		}
+		_ = root.Close()
+	}
+}
+
 func (s *Server) hydrateInferenceJobs() {
 	if s.idx == nil || s.inference == nil {
 		return
 	}
+	s.sweepOrphanedInferenceStaging()
 	recs, err := s.idx.ListInferenceJobs(context.Background(), "", "", maxInferenceJobsKept)
 	if err != nil || len(recs) == 0 {
 		return
@@ -832,12 +900,14 @@ func (s *Server) recordInferenceEvent(task, jobID, status string) {
 }
 
 func (s *Server) cleanupInferenceStaging(job *inferenceJob) {
-	if job.stagingDir != "" {
-		_ = os.RemoveAll(job.stagingDir)
+	if job == nil {
+		return
 	}
+	removeInferenceStagingDir(job.stagingSidecarRoot, job.stagingRel, job.stagingDir)
 }
 
 func (s *Server) runInferenceJob(job *inferenceJob, cmdArgv []string) {
+	defer s.cleanupInferenceStaging(job)
 	s.inference.runSlots <- struct{}{}
 	defer func() { <-s.inference.runSlots }()
 
@@ -945,10 +1015,11 @@ func (s *Server) runInferenceJob(job *inferenceJob, cmdArgv []string) {
 			// dimensions before committing the staged output atomically into
 			// the asset's canonical sidecar artifact.
 			commitOpts := sidecar.PhotoArtifactWriteOptions{
-				SourceRevision:  rt.sourceRevision,
-				ExpectedWidth:   rt.sourceWidth,
-				ExpectedHeight:  rt.sourceHeight,
-				RequireFullSize: job.task == inferenceTaskDenoise,
+				SourceRevision:    rt.sourceRevision,
+				SourceContentHash: rt.sourceContentHash,
+				ExpectedWidth:     rt.sourceWidth,
+				ExpectedHeight:    rt.sourceHeight,
+				RequireFullSize:   job.task == inferenceTaskDenoise,
 				Precommit: func() error {
 					if rt.sourceRevision == "" || rt.folderRoot == "" {
 						return nil
@@ -967,6 +1038,9 @@ func (s *Server) runInferenceJob(job *inferenceJob, cmdArgv []string) {
 				},
 			}
 			meta, commitErr := s.idx.Sidecars().CommitPhotoArtifactFileWithOptions(rt.sidecarRoot, rt.relPath, artKey, rt.stagedPath, commitOpts)
+			if rt.stagedPath != "" {
+				_ = os.Remove(rt.stagedPath)
+			}
 
 			job.mu.Lock()
 			if job.items[i].Status != exportItemDone && job.items[i].Status != exportItemFailed {
@@ -1204,11 +1278,18 @@ func (s *Server) handleCreateInferenceJob(w http.ResponseWriter, r *http.Request
 	}
 
 	jobID := randomToken("inf_", 12)
-	stagingDir := filepath.Join(libSidecarRoot, filepath.FromSlash(inferenceStagingRelBase), jobID)
+	stagingRel := filepath.Join(filepath.FromSlash(inferenceStagingRelBase), jobID)
+	stagingDir := filepath.Join(libSidecarRoot, stagingRel)
 	if err := os.MkdirAll(stagingDir, 0o755); err != nil {
 		writeError(w, http.StatusInternalServerError, "create inference staging directory: "+err.Error())
 		return
 	}
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			removeInferenceStagingDir(libSidecarRoot, stagingRel, stagingDir)
+		}
+	}()
 
 	artifactKey := task + "." + format
 	if task == inferenceTaskDenoise {
@@ -1219,13 +1300,16 @@ func (s *Server) handleCreateInferenceJob(w http.ResponseWriter, r *http.Request
 	itemStatuses := make([]inferenceItemStatus, 0, len(resolved))
 	runtimeItems := make([]inferenceItemRuntime, 0, len(resolved))
 	for i, a := range resolved {
-		liveRev, _, rErr := liveSourceRevision(a)
+		liveRev, liveHash, _, rErr := liveSourceRevisionAndHash(a)
 		if rErr != nil {
-			_ = os.RemoveAll(stagingDir)
 			writeError(w, http.StatusNotFound, fmt.Sprintf("source file missing for asset %q", a.ID))
 			return
 		}
-		srcW, srcH := liveSourceDimensions(a, liveRev)
+		srcW, srcH := liveSourceDimensions(a)
+		if task == inferenceTaskDenoise && (srcW <= 0 || srcH <= 0) {
+			writeAPIError(w, http.StatusUnprocessableEntity, "denoised-dimension-mismatch", fmt.Sprintf("cannot verify full-size denoise for asset %q because source dimensions are unknown", a.ID))
+			return
+		}
 		stagedPath := filepath.Join(stagingDir, fmt.Sprintf("item-%d.%s", i, artifactKey))
 		manifestAssets = append(manifestAssets, inferenceManifestAsset{
 			Index:          i,
@@ -1246,13 +1330,14 @@ func (s *Server) handleCreateInferenceJob(w http.ResponseWriter, r *http.Request
 			Megapixels:  itemMegapixels(srcW, srcH, req.Options.MaxEdge),
 		})
 		runtimeItems = append(runtimeItems, inferenceItemRuntime{
-			folderRoot:     a.FolderRoot,
-			sidecarRoot:    a.SidecarRoot,
-			relPath:        a.RelPath,
-			stagedPath:     stagedPath,
-			sourceRevision: liveRev,
-			sourceWidth:    srcW,
-			sourceHeight:   srcH,
+			folderRoot:        a.FolderRoot,
+			sidecarRoot:       a.SidecarRoot,
+			relPath:           a.RelPath,
+			stagedPath:        stagedPath,
+			sourceRevision:    liveRev,
+			sourceContentHash: liveHash,
+			sourceWidth:       srcW,
+			sourceHeight:      srcH,
 		})
 	}
 
@@ -1272,32 +1357,33 @@ func (s *Server) handleCreateInferenceJob(w http.ResponseWriter, r *http.Request
 	}
 	manifestRaw, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
-		_ = os.RemoveAll(stagingDir)
 		writeError(w, http.StatusInternalServerError, "encode inference manifest: "+err.Error())
 		return
 	}
 	manifestPath := filepath.Join(stagingDir, ".manifest.json")
 	if err := os.WriteFile(manifestPath, manifestRaw, 0o600); err != nil {
-		_ = os.RemoveAll(stagingDir)
 		writeError(w, http.StatusInternalServerError, "write inference manifest: "+err.Error())
 		return
 	}
 
 	job := &inferenceJob{
-		id:           jobID,
-		task:         task,
-		status:       exportStatusQueued,
-		total:        len(itemStatuses),
-		options:      manifestOpts,
-		createdAt:    time.Now(),
-		stagingDir:   stagingDir,
-		manifestPath: manifestPath,
-		items:        itemStatuses,
-		runtimeItems: runtimeItems,
-		subs:         map[chan exportEvent]struct{}{},
+		id:                 jobID,
+		task:               task,
+		status:             exportStatusQueued,
+		total:              len(itemStatuses),
+		options:            manifestOpts,
+		createdAt:          time.Now(),
+		stagingSidecarRoot: libSidecarRoot,
+		stagingRel:         stagingRel,
+		stagingDir:         stagingDir,
+		manifestPath:       manifestPath,
+		items:              itemStatuses,
+		runtimeItems:       runtimeItems,
+		subs:               map[chan exportEvent]struct{}{},
 	}
 	s.inference.addJob(job)
 	s.persistInferenceJob(job)
+	handedOff = true
 	go s.runInferenceJob(job, append([]string(nil), cmd...))
 
 	writeJSON(w, http.StatusAccepted, map[string]any{
@@ -1475,10 +1561,7 @@ func (s *Server) handleGetInferenceItemResult(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	f, meta, err := s.idx.Sidecars().OpenPhotoArtifactWithOptions(asset.FolderRoot, asset.SidecarRoot, asset.RelPath, item.ArtifactKey, sidecar.PhotoArtifactReadOptions{
-		SourceRevision: liveRev,
-		SourceModTime:  srcInfo.ModTime(),
-	})
+	f, meta, err := s.idx.Sidecars().OpenPhotoArtifactWithOptions(asset.FolderRoot, asset.SidecarRoot, asset.RelPath, item.ArtifactKey, liveSourceReadOptions(asset, liveRev, srcInfo))
 	if errors.Is(err, os.ErrNotExist) {
 		writeError(w, http.StatusNotFound, "inference output artifact missing")
 		return

@@ -49,18 +49,50 @@ var (
 	// ErrChecksumMismatch indicates a content-addressed blob whose payload
 	// SHA-256 digest does not match the requested digest.
 	ErrChecksumMismatch = errors.New("content sha256 mismatch")
+	// ErrPreconditionFailed indicates that an HTTP If-Match precondition did
+	// not match the currently stored artifact ETag.
+	ErrPreconditionFailed = errors.New("artifact precondition failed")
 )
 
+// PreconditionFailedError wraps ErrPreconditionFailed with the current stored
+// artifact ETag (empty when absent) so callers can include it on HTTP 412.
+type PreconditionFailedError struct {
+	CurrentETag string
+}
+
+func (e *PreconditionFailedError) Error() string {
+	return ErrPreconditionFailed.Error()
+}
+
+func (e *PreconditionFailedError) Unwrap() error {
+	return ErrPreconditionFailed
+}
+
 // PhotoArtifactWriteOptions controls source-revision binding, optional
-// precommit checks, and full-size dimension enforcement on write.
+// If-Match ETag CAS enforcement, precommit checks, and full-size dimension
+// enforcement on write.
 type PhotoArtifactWriteOptions struct {
-	SourceRevision  string
-	ExpectedWidth   int
-	ExpectedHeight  int
-	RequireFullSize bool
+	SourceRevision    string
+	SourceContentHash string
+	ExpectedWidth     int
+	ExpectedHeight    int
+	RequireFullSize   bool
+	// IfMatch enforces an HTTP If-Match ETag precondition against the currently
+	// stored artifact in this slot under the slot's write lock before commit.
+	IfMatch string
+	// FolderRoot and ReadOptions are used alongside IfMatch to evaluate the
+	// current slot's ETag (including colocated fallbacks and freshness).
+	FolderRoot  string
+	ReadOptions PhotoArtifactReadOptions
 	// Precommit runs under the artifact slot's write lock immediately before
 	// atomic rename. Returning a non-nil error aborts the commit cleanly.
 	Precommit func() error
+}
+
+// PhotoArtifactDeleteOptions controls optional If-Match enforcement on delete.
+type PhotoArtifactDeleteOptions struct {
+	IfMatch     string
+	ReadOptions PhotoArtifactReadOptions
 }
 
 // PhotoArtifactReadOptions controls source-revision freshness validation when
@@ -68,12 +100,67 @@ type PhotoArtifactWriteOptions struct {
 type PhotoArtifactReadOptions struct {
 	SourceRevision string
 	SourceModTime  time.Time
+	// SourceContentHash lazily returns the live source photo's SHA-256 content
+	// hash when SourceRevision differs (e.g. mtime-only touch/copy/sync) so
+	// byte-identical photos keep their painted masks and valid artifacts.
+	SourceContentHash func() (string, error)
 }
 
 type photoArtifactMetaFile struct {
-	SourceRevision string `json:"sourceRevision,omitempty"`
-	Width          int    `json:"width,omitempty"`
-	Height         int    `json:"height,omitempty"`
+	SourceRevision    string `json:"sourceRevision,omitempty"`
+	SourceContentHash string `json:"sourceContentHash,omitempty"`
+	Width             int    `json:"width,omitempty"`
+	Height            int    `json:"height,omitempty"`
+	FullSize          *bool  `json:"fullSize,omitempty"`
+}
+
+func (m photoArtifactMetaFile) hasAnyKnownField() bool {
+	return m.SourceRevision != "" || m.SourceContentHash != "" || m.Width > 0 || m.Height > 0 || m.FullSize != nil
+}
+
+// HasColocatedPhotoArtifactMeta reports whether name inside dir has a valid
+// hdr.toys "<name>.meta.json" companion metadata file. Used by folder scanners
+// and colocated readers so a user's own file beside a photo (such as
+// "IMG_0001.JPG.mask.jpg" or "IMG_0001.ARW.denoised.dng") is never hidden or
+// hijacked as a derived artifact.
+func HasColocatedPhotoArtifactMeta(dir, name string) bool {
+	if dir == "" || name == "" {
+		return false
+	}
+	raw, _, err := safefile.ReadRegular(filepath.Join(dir, name+artifactMetaSuffix), maxArtifactMetaBytes)
+	if err != nil {
+		return false
+	}
+	var mf photoArtifactMetaFile
+	if err := json.Unmarshal(raw, &mf); err != nil {
+		return false
+	}
+	return mf.hasAnyKnownField()
+}
+
+// IfMatchSatisfied evaluates an HTTP If-Match header using RFC 9110 strong
+// comparison against currentETag and exists.
+func IfMatchSatisfied(header, currentETag string, exists bool) bool {
+	h := strings.TrimSpace(header)
+	if h == "" {
+		return true
+	}
+	if h == "*" {
+		return exists
+	}
+	if !exists || currentETag == "" {
+		return false
+	}
+	for _, part := range strings.Split(h, ",") {
+		tag := strings.TrimSpace(part)
+		if tag == "" || strings.HasPrefix(tag, "W/") {
+			continue
+		}
+		if tag == currentETag {
+			return true
+		}
+	}
+	return false
 }
 
 // PhotoArtifactMeta describes one stored per-photo artifact.
@@ -182,27 +269,59 @@ func validateArtifactFile(f *os.File, info os.FileInfo, suffix string, limit int
 }
 
 // artifactFreshInRoot validates that a stored artifact file matches opts.
-// Canonical artifacts carrying a .meta.json record MUST match opts.SourceRevision
-// exactly. Untagged canonical or colocated artifacts are rejected if the source
-// photo's ModTime is strictly newer than the artifact's ModTime.
-func artifactFreshInRoot(root *os.Root, rel string, info os.FileInfo, opts PhotoArtifactReadOptions, colocated bool) (photoArtifactMetaFile, bool) {
-	if !colocated {
-		raw, _, err := safefile.ReadRegularInRoot(root, rel+artifactMetaSuffix, maxArtifactMetaBytes)
-		if err == nil {
-			var mf photoArtifactMetaFile
-			if uErr := json.Unmarshal(raw, &mf); uErr != nil {
-				return photoArtifactMetaFile{}, false
-			}
-			if opts.SourceRevision != "" && (mf.SourceRevision == "" || mf.SourceRevision != opts.SourceRevision) {
-				return photoArtifactMetaFile{}, false
-			}
-			return mf, true
+//
+// Artifacts carrying a .meta.json record match when SourceRevision matches
+// exactly (fast path, zero extra disk I/O) OR when SourceContentHash matches
+// the live source file's SHA-256 digest (mtime-only touch/copy/sync with
+// identical bytes). Genuine source replacements carry a different content hash
+// and are rejected.
+//
+// Colocated denoised and mask files require a valid companion .meta.json so
+// user-owned files beside a photo (such as "IMG_0001.JPG.mask.jpg") are never
+// mistaken for derived artifacts. Untagged canonical legacy masks are never
+// hidden solely because the photo's mtime moved forward.
+func artifactFreshInRoot(root *os.Root, rel string, spec formats.PhotoArtifactSpec, info os.FileInfo, opts PhotoArtifactReadOptions, colocated bool) (photoArtifactMetaFile, bool) {
+	raw, _, err := safefile.ReadRegularInRoot(root, rel+artifactMetaSuffix, maxArtifactMetaBytes)
+	if err == nil {
+		var mf photoArtifactMetaFile
+		if uErr := json.Unmarshal(raw, &mf); uErr != nil {
+			return photoArtifactMetaFile{}, false
 		}
-		if !errors.Is(err, os.ErrNotExist) {
-			if opts.SourceRevision != "" {
+		if colocated && (spec.Family == formats.ArtifactFamilyDenoised || spec.Family == formats.ArtifactFamilyMask) && !mf.hasAnyKnownField() {
+			return photoArtifactMetaFile{}, false
+		}
+		if opts.SourceRevision != "" {
+			if mf.SourceRevision != "" || mf.SourceContentHash != "" {
+				if mf.SourceRevision != "" && mf.SourceRevision == opts.SourceRevision {
+					return mf, true
+				}
+				if mf.SourceContentHash != "" && opts.SourceContentHash != nil {
+					if liveHash, hErr := opts.SourceContentHash(); hErr == nil && liveHash != "" && liveHash == mf.SourceContentHash {
+						mf.SourceRevision = opts.SourceRevision
+						return mf, true
+					}
+				}
+				return photoArtifactMetaFile{}, false
+			}
+			// Metadata carries only dimension/fullSize info without a bound
+			// source revision or content hash: preserve masks, apply mtime
+			// check for derived artifacts.
+			if spec.Family != formats.ArtifactFamilyMask && !opts.SourceModTime.IsZero() && info.ModTime().Before(opts.SourceModTime) {
 				return photoArtifactMetaFile{}, false
 			}
 		}
+		return mf, true
+	}
+	if colocated && (spec.Family == formats.ArtifactFamilyDenoised || spec.Family == formats.ArtifactFamilyMask) {
+		return photoArtifactMetaFile{}, false
+	}
+	if !colocated && !errors.Is(err, os.ErrNotExist) && opts.SourceRevision != "" {
+		return photoArtifactMetaFile{}, false
+	}
+	// Untagged canonical legacy masks belong to the user and must not vanish
+	// purely because the source photo's modification time changed.
+	if spec.Family == formats.ArtifactFamilyMask {
+		return photoArtifactMetaFile{}, true
 	}
 	if opts.SourceRevision != "" && !opts.SourceModTime.IsZero() && info.ModTime().Before(opts.SourceModTime) {
 		return photoArtifactMetaFile{}, false
@@ -354,7 +473,7 @@ func openNewestArtifactInRoot(rootDir, relPosix string, spec formats.PhotoArtifa
 			}
 			return nil, nil, err
 		}
-		mf, fresh := artifactFreshInRoot(root, rel, info, opts, colocated)
+		mf, fresh := artifactFreshInRoot(root, rel, spec, info, opts, colocated)
 		if !fresh {
 			_ = f.Close()
 			continue
@@ -484,6 +603,22 @@ func (s *Store) stageAndCommitPhotoArtifact(
 	if err != nil {
 		return nil, err
 	}
+
+	// 1b. Fast-fail stale If-Match preconditions before staging large bodies.
+	// The same check is re-evaluated atomically under the write lock before rename.
+	if strings.TrimSpace(opts.IfMatch) != "" {
+		lk := s.lockFor(lockKey)
+		lk.mu.RLock()
+		curETag, exists, cErr := currentArtifactETagLocked(opts.FolderRoot, sidecarRoot, relPosix, spec, limit, opts.ReadOptions)
+		lk.mu.RUnlock()
+		if cErr != nil {
+			return nil, cErr
+		}
+		if !IfMatchSatisfied(opts.IfMatch, curETag, exists) {
+			return nil, &PreconditionFailedError{CurrentETag: curETag}
+		}
+	}
+
 	target, err := SafeJoinRel(sidecarRoot, relPosix+suffix)
 	if err != nil {
 		return nil, err
@@ -548,6 +683,10 @@ func (s *Store) stageAndCommitPhotoArtifact(
 				_ = dst.Close()
 				return nil, fmt.Errorf("%w: denoised %s payload missing valid image dimensions", ErrArtifactDimensionMismatch, suffix)
 			}
+			if opts.ExpectedWidth <= 0 || opts.ExpectedHeight <= 0 {
+				_ = dst.Close()
+				return nil, fmt.Errorf("%w: source image dimensions are unknown; cannot verify full-size denoise for %s", ErrArtifactDimensionMismatch, suffix)
+			}
 			if !formats.DimensionsMatchFullSize(parsedW, parsedH, opts.ExpectedWidth, opts.ExpectedHeight) {
 				_ = dst.Close()
 				return nil, fmt.Errorf("%w: denoised %s is %dx%d, source is %dx%d", ErrArtifactDimensionMismatch, suffix, parsedW, parsedH, opts.ExpectedWidth, opts.ExpectedHeight)
@@ -568,14 +707,21 @@ func (s *Store) stageAndCommitPhotoArtifact(
 		return nil, fmt.Errorf("close staging file: %w", err)
 	}
 
-	// 4. Stage companion .meta.json (if recording revision or dimensions) WITHOUT lock.
+	// 4. Stage companion .meta.json (if recording revision, content hash, or dimensions) WITHOUT lock.
 	var tmpMetaRel string
 	metaRenamed := false
-	if opts.SourceRevision != "" || outW > 0 || outH > 0 {
+	if opts.SourceRevision != "" || opts.SourceContentHash != "" || outW > 0 || outH > 0 {
+		var fullSize *bool
+		if spec.Family == formats.ArtifactFamilyDenoised && opts.RequireFullSize && outW > 0 && outH > 0 {
+			v := true
+			fullSize = &v
+		}
 		mfBytes, mErr := json.Marshal(photoArtifactMetaFile{
-			SourceRevision: opts.SourceRevision,
-			Width:          outW,
-			Height:         outH,
+			SourceRevision:    opts.SourceRevision,
+			SourceContentHash: opts.SourceContentHash,
+			Width:             outW,
+			Height:            outH,
+			FullSize:          fullSize,
 		})
 		if mErr != nil {
 			return nil, fmt.Errorf("marshal artifact metadata: %w", mErr)
@@ -606,7 +752,7 @@ func (s *Store) stageAndCommitPhotoArtifact(
 	}
 
 	// 5. Acquire per-slot write lock ONLY for the instant atomic commit:
-	// precommit check -> rename payload -> rename metadata -> remove stale siblings.
+	// precommit check -> If-Match CAS check -> rename payload -> rename metadata -> remove stale siblings.
 	lk := s.lockFor(lockKey)
 	lk.mu.Lock()
 	defer lk.mu.Unlock()
@@ -614,6 +760,15 @@ func (s *Store) stageAndCommitPhotoArtifact(
 	if opts.Precommit != nil {
 		if err := opts.Precommit(); err != nil {
 			return nil, err
+		}
+	}
+	if strings.TrimSpace(opts.IfMatch) != "" {
+		curETag, exists, cErr := currentArtifactETagLocked(opts.FolderRoot, sidecarRoot, relPosix, spec, limit, opts.ReadOptions)
+		if cErr != nil {
+			return nil, cErr
+		}
+		if !IfMatchSatisfied(opts.IfMatch, curETag, exists) {
+			return nil, &PreconditionFailedError{CurrentETag: curETag}
 		}
 	}
 
@@ -685,10 +840,38 @@ func cleanupSiblingArtifactsInRoot(root *os.Root, sidecarRoot, relPosix, keptSuf
 	return nil
 }
 
+func currentArtifactETagLocked(folderRoot, sidecarRoot, relPosix string, spec formats.PhotoArtifactSpec, limit int64, opts PhotoArtifactReadOptions) (string, bool, error) {
+	slotSpec := spec
+	if len(spec.AllFamilySuffixes) > 0 {
+		slotSpec.Suffixes = spec.AllFamilySuffixes
+	}
+	if f, meta, err := openNewestArtifactInRoot(sidecarRoot, relPosix, slotSpec, limit, opts, false); err == nil {
+		_ = f.Close()
+		return meta.ETag, true, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", false, err
+	}
+	if folderRoot != "" {
+		if f, meta, err := openNewestArtifactInRoot(folderRoot, relPosix, slotSpec, limit, opts, true); err == nil {
+			_ = f.Close()
+			return meta.ETag, true, nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", false, err
+		}
+	}
+	return "", false, nil
+}
+
 // DeletePhotoArtifact removes disposable per-photo artifact files (and their
 // companion .meta.json files) matching key strictly under <sidecarRoot>.
 // Source photo folders and colocated files are never modified.
 func (s *Store) DeletePhotoArtifact(sidecarRoot, relPosix, key string) (bool, error) {
+	return s.DeletePhotoArtifactWithOptions("", sidecarRoot, relPosix, key, PhotoArtifactDeleteOptions{})
+}
+
+// DeletePhotoArtifactWithOptions is DeletePhotoArtifact with optional If-Match
+// ETag precondition enforcement under the slot's write lock.
+func (s *Store) DeletePhotoArtifactWithOptions(folderRoot, sidecarRoot, relPosix, key string, opts PhotoArtifactDeleteOptions) (bool, error) {
 	spec, ok := formats.ParsePhotoArtifactKey(key)
 	if !ok {
 		return false, fmt.Errorf("%w: %q", ErrInvalidArtifact, key)
@@ -701,6 +884,17 @@ func (s *Store) DeletePhotoArtifact(sidecarRoot, relPosix, key string) (bool, er
 	lk := s.lockFor(lockKey)
 	lk.mu.Lock()
 	defer lk.mu.Unlock()
+
+	if strings.TrimSpace(opts.IfMatch) != "" {
+		limit := MaxPhotoArtifactBytesFor(spec)
+		curETag, exists, cErr := currentArtifactETagLocked(folderRoot, sidecarRoot, relPosix, spec, limit, opts.ReadOptions)
+		if cErr != nil {
+			return false, cErr
+		}
+		if !IfMatchSatisfied(opts.IfMatch, curETag, exists) {
+			return false, &PreconditionFailedError{CurrentETag: curETag}
+		}
+	}
 
 	root, err := openSidecarRoot(sidecarRoot, false, false)
 	if err != nil {
@@ -815,7 +1009,7 @@ func (s *Store) ListPhotoArtifactsWithOptions(folderRoot, sidecarRoot, relPosix 
 				lk.mu.RUnlock()
 				continue
 			}
-			mf, fresh := artifactFreshInRoot(root, relEntry, info, opts, colocated)
+			mf, fresh := artifactFreshInRoot(root, relEntry, spec, info, opts, colocated)
 			if !fresh {
 				_ = f.Close()
 				lk.mu.RUnlock()

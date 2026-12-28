@@ -457,7 +457,25 @@ func TestInferenceRestartHydrationAndPersistence(t *testing.T) {
 	})
 	_ = idx1.Close()
 
-	// Reopen index + Server -> running job reconciled to failed, completed preserved.
+	// Seed orphaned staging directories from killed/crashed inference jobs
+	// (both a DB-tracked running job and an untracked crash orphan).
+	stagingBase := filepath.Join(photosDir, ".hdrtoys", ".tmp", "inference")
+	crashedStage := filepath.Join(stagingBase, "inf_crashed")
+	orphanStage := filepath.Join(stagingBase, "inf_orphan_nodb")
+	for _, dir := range []string{crashedStage, orphanStage} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, ".manifest.json"), []byte(`{}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "item-0.depth.png"), []byte("partial"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Reopen index + Server -> running job reconciled to failed, completed preserved,
+	// and ALL orphaned staging directories swept cleanly on startup.
 	idx2, err := index.Open(dbPath, "", folders, sidecar.NewStore())
 	if err != nil {
 		t.Fatal(err)
@@ -466,6 +484,11 @@ func TestInferenceRestartHydrationAndPersistence(t *testing.T) {
 	srv2, err := api.New(api.Options{LibraryID: "lib", Index: idx2})
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, dir := range []string{crashedStage, orphanStage} {
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Fatalf("expected orphaned inference staging dir %s swept on startup, stat err=%v", dir, err)
+		}
 	}
 	crashed := doReq(t, srv2, http.MethodGet, "/inference/jobs/inf_crashed", nil, nil)
 	if crashed.Code != http.StatusOK || !strings.Contains(crashed.Body.String(), `"status":"failed"`) {
@@ -568,5 +591,109 @@ func TestInferenceDenoiseRejectsMaxEdgeAndReducedResolutionOutput(t *testing.T) 
 	}
 	if head := doReq(t, srv, http.MethodHead, "/assets/"+assets[0].ID+"/artifacts/depth.png", nil, nil); head.Code != http.StatusNotFound {
 		t.Fatalf("stale depth.png from replaced source must not be committed, HEAD=%d", head.Code)
+	}
+}
+
+// Round 2 Finding 4 & Finding 1(a):
+//   - Cancelled and SIGKILL'd inference jobs must leave zero staging files behind.
+//   - POST /inference/denoise for an asset with unknown source dimensions (e.g.
+//     CR3) must return 422 denoised-dimension-mismatch and leak zero staging dirs.
+func TestInferenceKilledAndCancelledJobsCleanUpStagingFiles(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX SIGKILL mock runner test runs on unix")
+	}
+	fullProbe := `{"available":true,"gpu":{"available":true},"tasks":{"depth":{"available":true,"models":["d"],"outputFormats":["png"]},"denoise":{"available":true,"models":["n"],"outputFormats":["exr"]}}}`
+
+	// 1. Runner that writes a partial staged file and dies via SIGKILL.
+	killScript := filepath.Join(t.TempDir(), "kill-runner.py")
+	killBody := "#!/usr/bin/env python3\n" +
+		"import json, os, signal, sys\n" +
+		"if '--probe' in sys.argv:\n" +
+		"    print(" + strconvQuote(fullProbe) + ")\n" +
+		"    sys.exit(0)\n" +
+		"mpath = sys.argv[sys.argv.index('--job') + 1]\n" +
+		"with open(mpath, 'r', encoding='utf-8') as f:\n" +
+		"    m = json.load(f)\n" +
+		"with open(m['assets'][0]['outputPath'] + '.partial', 'wb') as out:\n" +
+		"    out.write(b'partial-leaked-bytes')\n" +
+		"os.kill(os.getpid(), signal.SIGKILL)\n"
+	if err := os.WriteFile(killScript, []byte(killBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, idx, photosDir := newTestServerWithStorage(t, api.StorageOptions{InferenceCommand: []string{"python3", killScript}})
+	if err := os.WriteFile(filepath.Join(photosDir, "shot.jpg"), testJPEGWithDims(t, 80, 60, color.RGBA{1, 2, 3, 255}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(photosDir, "unknown.cr3"), []byte{0, 0, 0, 24, 'f', 't', 'y', 'p', 'c', 'r', 'x', ' ', 0, 0, 0, 1}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := idx.ScanAll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	jpgID := index.MakeAssetID("main", "shot.jpg")
+	cr3ID := index.MakeAssetID("main", "unknown.cr3")
+	stagingBase := filepath.Join(photosDir, ".hdrtoys", ".tmp", "inference")
+
+	// Submit job whose runner gets SIGKILL'd mid-write -> must fail & clean up staging dir.
+	body, _ := json.Marshal(map[string]any{"assetId": jpgID})
+	rec := doReq(t, srv, http.MethodPost, "/inference/depth", body, map[string]string{"Content-Type": "application/json"})
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("POST /inference/depth (kill runner): %d %s", rec.Code, rec.Body.String())
+	}
+	var queued struct {
+		JobID string `json:"jobId"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &queued)
+
+	var final struct {
+		Status string `json:"status"`
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		poll := doReq(t, srv, http.MethodGet, "/inference/jobs/"+queued.JobID, nil, nil)
+		_ = json.Unmarshal(poll.Body.Bytes(), &final)
+		if final.Status == "failed" || final.Status == "completed" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if final.Status != "failed" {
+		t.Fatalf("SIGKILL runner job status=%q, want failed", final.Status)
+	}
+	if _, err := os.Stat(filepath.Join(stagingBase, queued.JobID)); !os.IsNotExist(err) {
+		t.Fatalf("SIGKILL runner left staging directory behind: err=%v", err)
+	}
+
+	// 2. Cancelled slow job also leaves zero staging files behind.
+	slowCmd := writeMockInferenceRunner(t, fullProbe, "5", false)
+	srv.SetStorage(api.StorageOptions{InferenceCommand: slowCmd})
+	rec = doReq(t, srv, http.MethodPost, "/inference/depth", body, map[string]string{"Content-Type": "application/json"})
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("POST /inference/depth (slow): %d", rec.Code)
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &queued)
+	if del := doReq(t, srv, http.MethodDelete, "/inference/jobs/"+queued.JobID, nil, nil); del.Code != http.StatusOK {
+		t.Fatalf("DELETE /inference/jobs/%s: %d", queued.JobID, del.Code)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if srv.ActiveInferenceCount() == 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if _, err := os.Stat(filepath.Join(stagingBase, queued.JobID)); !os.IsNotExist(err) {
+		t.Fatalf("cancelled job left staging directory behind: err=%v", err)
+	}
+
+	// 3. Denoise on unknown-dimension CR3 returns 422 and leaks zero staging dirs.
+	cr3Body, _ := json.Marshal(map[string]any{"assetId": cr3ID, "options": map[string]any{"format": "exr"}})
+	cr3Rec := doReq(t, srv, http.MethodPost, "/inference/denoise", cr3Body, map[string]string{"Content-Type": "application/json"})
+	if cr3Rec.Code != http.StatusUnprocessableEntity || !strings.Contains(cr3Rec.Body.String(), "denoised-dimension-mismatch") {
+		t.Fatalf("POST /inference/denoise on unknown-dim CR3: code=%d body=%s, want 422 denoised-dimension-mismatch", cr3Rec.Code, cr3Rec.Body.String())
+	}
+	if entries, err := os.ReadDir(stagingBase); err == nil && len(entries) > 0 {
+		t.Fatalf("expected 0 leftover staging dirs in %s, got %d", stagingBase, len(entries))
 	}
 }

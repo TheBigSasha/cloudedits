@@ -1848,6 +1848,28 @@ func SourceRevisionOf(f *os.File, info fs.FileInfo) (string, error) {
 	return computeSourceRevisionFromPrefix(info.Size(), info.ModTime().UTC().UnixNano(), prefix[:n]), nil
 }
 
+// SourceContentHashOf computes the lowercase hex SHA-256 digest of the entire
+// source file f via ReadAt without disturbing f's read offset. Used to
+// distinguish mtime-only changes (touch/copy/sync) from genuine source
+// replacements so user-painted masks and valid artifacts survive date changes.
+func SourceContentHashOf(f *os.File, size int64) (string, error) {
+	if f == nil {
+		return "", errors.New("nil source file")
+	}
+	if size < 0 {
+		info, err := f.Stat()
+		if err != nil {
+			return "", err
+		}
+		size = info.Size()
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, io.NewSectionReader(f, 0, size)); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
 func computeSourceRevisionFromPrefix(size, mtimeNs int64, prefix []byte) string {
 	h := sha256.New()
 	_, _ = fmt.Fprintf(h, "%d:%d:", size, mtimeNs)

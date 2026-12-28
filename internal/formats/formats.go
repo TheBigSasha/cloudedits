@@ -73,10 +73,13 @@ const EditThumbnailSuffix = ".edit_thumbnail.jpg"
 // editor that keeps its artifacts beside the photos writes these into the
 // photo folder itself, where they carry a .jpg extension but are a derived
 // preview of another asset, never a photo. The suffix match is
-// case-insensitive and requires a source filename in front of it.
+// case-insensitive and requires a supported media filename in front of it.
 func IsEditThumbnailName(name string) bool {
 	base := filepath.Base(name)
-	return len(base) > len(EditThumbnailSuffix) && strings.EqualFold(base[len(base)-len(EditThumbnailSuffix):], EditThumbnailSuffix)
+	if len(base) <= len(EditThumbnailSuffix) || !strings.EqualFold(base[len(base)-len(EditThumbnailSuffix):], EditThumbnailSuffix) {
+		return false
+	}
+	return isArtifactOwnerFilename(base[:len(base)-len(EditThumbnailSuffix)])
 }
 
 // auxChannelAllowedSuffixes maps recognized auxiliary channel names to all
@@ -165,14 +168,16 @@ func AuxChannelSuffixForData(channel string, data []byte) (suffix, contentType s
 // "<photo filename>.depth.png"). An editor that keeps artifacts beside the
 // photos writes these into the photo folder itself, where they carry an image
 // extension but are derived channels of another asset, never standalone photos.
-// The suffix match is case-insensitive and requires a source filename in front
-// of it.
+// The suffix match is case-insensitive and requires a supported media filename
+// in front of it so user photos such as "Holiday.depth.jpg" are never hidden.
 func IsAuxChannelName(name string) bool {
 	base := filepath.Base(name)
 	for _, suffixes := range auxChannelAllowedSuffixes {
 		for _, suffix := range suffixes {
 			if len(base) > len(suffix) && strings.EqualFold(base[len(base)-len(suffix):], suffix) {
-				return true
+				if isArtifactOwnerFilename(base[:len(base)-len(suffix)]) {
+					return true
+				}
 			}
 		}
 	}

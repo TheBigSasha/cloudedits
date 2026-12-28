@@ -280,13 +280,20 @@ func TestPhotoArtifactsSecurityTraversalBadMagicAndColocatedSacred(t *testing.T)
 		t.Fatalf("PUT DNG bytes to depth.png: %d, want 415", rec.Code)
 	}
 
-	// Colocated artifacts beside photo are read-only, never indexed as assets, and never deleted.
+	// Colocated artifacts beside photo (with hdr.toys .meta.json) are read-only,
+	// never indexed as assets, and never deleted.
 	colocatedEXR := filepath.Join(photoDir, "IMG_0001.JPG.denoised.exr")
 	colocatedMask := filepath.Join(photoDir, "IMG_0001.JPG.mask.sky.png")
 	if err := os.WriteFile(colocatedEXR, sampleEXRBytes, 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(colocatedEXR+".meta.json", []byte(`{"fullSize":true}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(colocatedMask, samplePNG(t, 4, 4, color.RGBA{1, 2, 3, 255}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(colocatedMask+".meta.json", []byte(`{"width":4,"height":4}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := srv.idx.ScanAll(context.Background()); err != nil {

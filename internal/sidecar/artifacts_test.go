@@ -125,14 +125,27 @@ func TestPhotoArtifactsColocatedFallbackAndSymlinkEscapeRejected(t *testing.T) {
 	sidecarRoot := filepath.Join(photoDir, ".hdrtoys")
 	rel := "IMG_0001.ARW"
 
-	// Colocated read-only fallback beside source photo.
+	// Colocated read-only fallback beside source photo (requires hdr.toys .meta.json
+	// for denoised/mask so a user's own file beside a photo is never hijacked).
 	colocatedPath := filepath.Join(photoDir, rel+".denoised.exr")
 	if err := os.WriteFile(colocatedPath, testEXRBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(colocatedPath+artifactMetaSuffix, []byte(`{"fullSize":true}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	got, meta, err := store.ReadPhotoArtifact(photoDir, sidecarRoot, rel, "denoised")
 	if err != nil || !bytes.Equal(got, testEXRBytes) || !meta.Colocated {
 		t.Fatalf("expected colocated fallback: err=%v meta=%+v", err, meta)
+	}
+
+	// User-owned colocated file without .meta.json must NOT be treated as a colocated mask artifact.
+	userMaskPath := filepath.Join(photoDir, rel+".mask.jpg")
+	if err := os.WriteFile(userMaskPath, testJPGBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.ReadPhotoArtifact(photoDir, sidecarRoot, rel, "mask.jpg"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("user-owned colocated mask.jpg without .meta.json must not be hijacked as artifact, got err=%v", err)
 	}
 
 	// DELETE must NEVER remove colocated file in source folder!
@@ -220,5 +233,71 @@ func TestCubeBlobsContentAddressedLifecycle(t *testing.T) {
 	deleted2, err := store.DeleteCubeBlob(sidecarRoot, digest)
 	if err != nil || deleted2 {
 		t.Fatalf("DeleteCubeBlob second: deleted=%v err=%v", deleted2, err)
+	}
+}
+
+func TestEditThumbnailStampsIncludesUserTopLevelFolders(t *testing.T) {
+	store := NewStore()
+	sidecarRoot := filepath.Join(t.TempDir(), ".hdrtoys")
+
+	userRels := []string{
+		"exports/a.jpg",
+		"presets/b.jpg",
+		"blobs/c.jpg",
+		"inference/d.jpg",
+		"DCIM/e.jpg",
+	}
+	for _, rel := range userRels {
+		if _, err := store.WriteEditThumbnail(sidecarRoot, rel, testJPGBytes); err != nil {
+			t.Fatalf("WriteEditThumbnail(%s): %v", rel, err)
+		}
+	}
+	// Reserved internal dirs must still be skipped and non-preview files ignored.
+	for _, internalRel := range []string{
+		".tmp/stale.jpg.edit_thumbnail.jpg",
+		".quarantine/q.jpg.edit_thumbnail.jpg",
+		"renders/r.jpg.edit_thumbnail.jpg",
+		"presets/warm.json",
+		"blobs/cube/0000000000000000000000000000000000000000000000000000000000000000.cube",
+	} {
+		full := filepath.Join(sidecarRoot, filepath.FromSlash(internalRel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, testJPGBytes, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	stamps := EditThumbnailStamps(sidecarRoot)
+	for _, rel := range userRels {
+		if stamps[rel] == 0 {
+			t.Errorf("EditThumbnailStamps missed user top-level folder preview %q (got %v)", rel, stamps)
+		}
+	}
+	if len(stamps) != len(userRels) {
+		t.Fatalf("EditThumbnailStamps returned %d entries (%v), want %d", len(stamps), stamps, len(userRels))
+	}
+}
+
+func TestIfMatchSatisfiedRules(t *testing.T) {
+	tag := `"sha256-0123456789abcdef0123456789abcdef"`
+	if !IfMatchSatisfied("", "", false) || !IfMatchSatisfied("", tag, true) {
+		t.Fatal("empty If-Match must always pass")
+	}
+	if IfMatchSatisfied("*", "", false) {
+		t.Fatal("If-Match: * must fail when resource does not exist")
+	}
+	if !IfMatchSatisfied("*", tag, true) {
+		t.Fatal("If-Match: * must pass when resource exists")
+	}
+	if !IfMatchSatisfied(tag, tag, true) || !IfMatchSatisfied(`"other", `+tag, tag, true) {
+		t.Fatal("matching strong ETag must pass")
+	}
+	if IfMatchSatisfied("W/"+tag, tag, true) {
+		t.Fatal("weak ETag must fail strong If-Match comparison")
+	}
+	if IfMatchSatisfied(`"stale"`, tag, true) || IfMatchSatisfied(tag, "", false) {
+		t.Fatal("mismatched or absent resource ETag must fail If-Match")
 	}
 }

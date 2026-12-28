@@ -918,7 +918,7 @@ func (s *Server) handleAssetBlob(w http.ResponseWriter, r *http.Request) {
 	_ = src.Close()
 
 	editThumbPath, _ := sidecar.EditThumbnailPath(asset.SidecarRoot, asset.RelPath)
-	if editThumbPath != "" && !s.idx.Sidecars().IsEditThumbnailFresh(asset.SidecarRoot, asset.RelPath, liveRev, info.ModTime()) {
+	if editThumbPath != "" && !s.idx.Sidecars().IsEditThumbnailFreshWithOptions(asset.SidecarRoot, asset.RelPath, liveSourceReadOptions(asset, liveRev, info)) {
 		editThumbPath = ""
 	}
 	res, err := s.thumbs.Resolve(r.Context(), asset.AbsPath, liveRev, editThumbPath, tier)
@@ -1363,13 +1363,13 @@ func (s *Server) handlePutEditThumbnail(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	liveRev, _, err := liveSourceRevision(asset)
+	liveRev, liveHash, srcInfo, err := liveSourceRevisionAndHash(asset)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "source file missing")
 		return
 	}
 	if want := requestedSourceRevision(r); want != "" && want != liveRev {
-		writeAPIError(w, http.StatusConflict, "source-revision-mismatch", "source photo has a different revision than requested")
+		writeSourceRevisionConflict(w, liveRev, "source photo has a different revision than requested")
 		return
 	}
 
@@ -1389,8 +1389,40 @@ func (s *Server) handlePutEditThumbnail(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	if _, err := s.idx.Sidecars().WriteEditThumbnailForRevision(asset.SidecarRoot, asset.RelPath, data, liveRev); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+	writeOpts := sidecar.PhotoArtifactWriteOptions{
+		SourceRevision:    liveRev,
+		SourceContentHash: liveHash,
+		IfMatch:           r.Header.Get("If-Match"),
+		FolderRoot:        asset.FolderRoot,
+		ReadOptions: sidecar.PhotoArtifactReadOptions{
+			SourceRevision:    liveRev,
+			SourceModTime:     srcInfo.ModTime(),
+			SourceContentHash: func() (string, error) { return liveHash, nil },
+		},
+		Precommit: func() error {
+			curRev, _, rErr := liveSourceRevision(asset)
+			if rErr != nil {
+				return rErr
+			}
+			if curRev != liveRev {
+				return &sourceRevisionConflictError{CurrentRevision: curRev}
+			}
+			return nil
+		},
+	}
+	if _, err := s.idx.Sidecars().WriteEditThumbnailWithOptions(asset.SidecarRoot, asset.RelPath, data, writeOpts); err != nil {
+		var (
+			preErr  *sidecar.PreconditionFailedError
+			revConf *sourceRevisionConflictError
+		)
+		switch {
+		case errors.As(err, &preErr):
+			writePreconditionFailed(w, liveRev, preErr.CurrentETag, "edit thumbnail changed since it was read")
+		case errors.As(err, &revConf):
+			writeSourceRevisionConflict(w, revConf.CurrentRevision, "source photo changed while edit thumbnail was uploading")
+		default:
+			writeError(w, http.StatusInternalServerError, err.Error())
+		}
 		return
 	}
 	// The preview is stored; a journal that cannot be appended only delays
@@ -1446,14 +1478,11 @@ func (s *Server) handleGetAuxChannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if want := requestedSourceRevision(r); want != "" && want != liveRev {
-		writeAPIError(w, http.StatusConflict, "source-revision-mismatch", "source photo has a different revision than requested")
+		writeSourceRevisionConflict(w, liveRev, "source photo has a different revision than requested")
 		return
 	}
 
-	data, _, err := s.idx.Sidecars().ReadAuxChannelWithOptions(asset.FolderRoot, asset.SidecarRoot, asset.RelPath, channel, sidecar.PhotoArtifactReadOptions{
-		SourceRevision: liveRev,
-		SourceModTime:  srcInfo.ModTime(),
-	})
+	data, _, err := s.idx.Sidecars().ReadAuxChannelWithOptions(asset.FolderRoot, asset.SidecarRoot, asset.RelPath, channel, liveSourceReadOptions(asset, liveRev, srcInfo))
 	if errors.Is(err, sidecar.ErrInvalidAuxChannel) {
 		writeError(w, http.StatusBadRequest, "invalid auxiliary channel")
 		return
@@ -1505,13 +1534,13 @@ func (s *Server) handlePutAuxChannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	liveRev, _, err := liveSourceRevision(asset)
+	liveRev, liveHash, srcInfo, err := liveSourceRevisionAndHash(asset)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "source file missing")
 		return
 	}
 	if want := requestedSourceRevision(r); want != "" && want != liveRev {
-		writeAPIError(w, http.StatusConflict, "source-revision-mismatch", "source photo has a different revision than requested")
+		writeSourceRevisionConflict(w, liveRev, "source photo has a different revision than requested")
 		return
 	}
 
@@ -1532,16 +1561,44 @@ func (s *Server) handlePutAuxChannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, err := s.idx.Sidecars().WriteAuxChannelForRevision(asset.SidecarRoot, asset.RelPath, channel, data, liveRev); err != nil {
-		if errors.Is(err, sidecar.ErrInvalidAuxChannel) {
+	writeOpts := sidecar.PhotoArtifactWriteOptions{
+		SourceRevision:    liveRev,
+		SourceContentHash: liveHash,
+		IfMatch:           r.Header.Get("If-Match"),
+		FolderRoot:        asset.FolderRoot,
+		ReadOptions: sidecar.PhotoArtifactReadOptions{
+			SourceRevision:    liveRev,
+			SourceModTime:     srcInfo.ModTime(),
+			SourceContentHash: func() (string, error) { return liveHash, nil },
+		},
+		Precommit: func() error {
+			curRev, _, rErr := liveSourceRevision(asset)
+			if rErr != nil {
+				return rErr
+			}
+			if curRev != liveRev {
+				return &sourceRevisionConflictError{CurrentRevision: curRev}
+			}
+			return nil
+		},
+	}
+	if _, err := s.idx.Sidecars().WriteAuxChannelWithOptions(asset.SidecarRoot, asset.RelPath, channel, data, writeOpts); err != nil {
+		var (
+			preErr  *sidecar.PreconditionFailedError
+			revConf *sourceRevisionConflictError
+		)
+		switch {
+		case errors.Is(err, sidecar.ErrInvalidAuxChannel):
 			writeError(w, http.StatusBadRequest, "invalid auxiliary channel")
-			return
-		}
-		if errors.Is(err, sidecar.ErrUnsupportedAuxFormat) {
+		case errors.Is(err, sidecar.ErrUnsupportedAuxFormat):
 			writeError(w, http.StatusUnsupportedMediaType, "auxiliary channel must be a valid JPEG or PNG")
-			return
+		case errors.As(err, &preErr):
+			writePreconditionFailed(w, liveRev, preErr.CurrentETag, "auxiliary channel changed since it was read")
+		case errors.As(err, &revConf):
+			writeSourceRevisionConflict(w, revConf.CurrentRevision, "source photo changed while auxiliary channel was uploading")
+		default:
+			writeError(w, http.StatusInternalServerError, err.Error())
 		}
-		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 

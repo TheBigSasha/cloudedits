@@ -1045,6 +1045,40 @@ func ProbeImageHeader(filePath string) (width, height int, hasGainMap bool) {
 	return width, height, hasGainMap
 }
 
+// ProbeFileDimensions reads full-resolution pixel dimensions from an already-open
+// media file without decoding full pixel buffers or disturbing f's read offset.
+// For OpenEXR and TIFF/DNG/RAW containers it parses full-resolution headers
+// directly rather than falling back to IFD0 preview thumbnails.
+func ProbeFileDimensions(f *os.File) (int, int) {
+	if f == nil {
+		return 0, 0
+	}
+	info, err := f.Stat()
+	if err != nil || info.Size() <= 0 {
+		return 0, 0
+	}
+	hdrLen := min(info.Size(), int64(64*1024))
+	hdr := make([]byte, hdrLen)
+	n, _ := f.ReadAt(hdr, 0)
+	hdr = hdr[:n]
+	if n == 0 {
+		return 0, 0
+	}
+	switch {
+	case formats.IsEXRMagic(hdr):
+		if w, h, ok := formats.ParseEXRDimensions(f, info.Size()); ok {
+			return w, h
+		}
+		return 0, 0
+	case formats.IsTIFFMagic(hdr):
+		if w, h, ok := formats.ParseTIFFDimensions(f, info.Size()); ok {
+			return w, h
+		}
+		return 0, 0
+	}
+	return decodeConfigWithPrefix(hdr, io.NewSectionReader(f, int64(n), info.Size()-int64(n)), f)
+}
+
 func probeFileDimensions(hdr []byte, f *os.File) (int, int) {
 	if info, err := f.Stat(); err == nil && info.Size() > 0 {
 		switch {
@@ -1052,10 +1086,12 @@ func probeFileDimensions(hdr []byte, f *os.File) (int, int) {
 			if w, h, ok := formats.ParseEXRDimensions(f, info.Size()); ok {
 				return w, h
 			}
+			return 0, 0
 		case formats.IsTIFFMagic(hdr):
 			if w, h, ok := formats.ParseTIFFDimensions(f, info.Size()); ok {
 				return w, h
 			}
+			return 0, 0
 		}
 	}
 	return decodeConfigWithPrefix(hdr, f, f)

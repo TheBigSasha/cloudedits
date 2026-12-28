@@ -365,14 +365,11 @@ func ParsePhotoArtifactDimensions(suffix string, ra io.ReaderAt, size int64) (wi
 
 // DimensionsMatchFullSize reports whether denoised output dimensions (outW, outH)
 // match full-size source dimensions (srcW, srcH), allowing exact 90-degree
-// orientation transposition while rejecting any reduced-resolution output.
-// When source dimensions are unknown (<= 0), any positive output dimensions pass.
+// orientation transposition while rejecting any reduced-resolution output or
+// unknown source dimensions.
 func DimensionsMatchFullSize(outW, outH, srcW, srcH int) bool {
-	if outW <= 0 || outH <= 0 {
+	if outW <= 0 || outH <= 0 || srcW <= 0 || srcH <= 0 {
 		return false
-	}
-	if srcW <= 0 || srcH <= 0 {
-		return true
 	}
 	return (outW == srcW && outH == srcH) || (outW == srcH && outH == srcW)
 }
