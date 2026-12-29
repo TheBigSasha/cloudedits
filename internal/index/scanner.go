@@ -49,7 +49,7 @@ func countMediaFiles(ctx context.Context, folders []config.FolderConfig) int {
 				}
 				return nil
 			}
-			if isSupported(name) {
+			if isSupported(name) && !isColocatedPhotoArtifact(filepath.Dir(p), name) {
 				total++
 			}
 			return nil
@@ -213,7 +213,7 @@ func (idx *Index) ScanFolder(ctx context.Context, fc config.FolderConfig) error 
 			}
 			return nil
 		}
-		if !isSupported(name) {
+		if !isSupported(name) || isColocatedPhotoArtifact(filepath.Dir(p), name) {
 			return nil
 		}
 		info, infoErr := d.Info()
@@ -585,6 +585,32 @@ func boolInt(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+// isColocatedPhotoArtifact reports whether name in dir is a colocated derived
+// photo artifact whose exact sibling source photo exists as a regular file in
+// the same directory. Standalone user photos named like "Holiday.denoised.dng",
+// "Holiday.depth.jpg", "Costume.mask.jpg", or "IMG_0002.mask.party.jpg" (or an
+// orphaned "*.ARW.denoised.dng" without its source sibling) return false so
+// they are never hidden from the library.
+//
+// For denoised and mask suffixes, a companion hdr.toys "<name>.meta.json"
+// sidecar is also required so a user's own file beside a photo (such as
+// "IMG_0001.JPG.mask.jpg" or "IMG_0001.ARW.denoised.dng" exported by another
+// tool) is never hidden as a derived artifact.
+func isColocatedPhotoArtifact(dir, name string) bool {
+	sourceName, spec, ok := formats.PhotoArtifactSourceName(name)
+	if !ok {
+		return false
+	}
+	info, err := os.Lstat(filepath.Join(dir, sourceName))
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	if spec.Family == formats.ArtifactFamilyDenoised || spec.Family == formats.ArtifactFamilyMask {
+		return sidecar.HasColocatedPhotoArtifactMeta(dir, name)
+	}
+	return true
 }
 
 // replaceKeywordsTx makes keywords the exact keyword set of assetID.

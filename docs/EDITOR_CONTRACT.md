@@ -14,9 +14,9 @@ Every HTTP response (JSON, binary blobs, redirects, and errors) includes:
 Responses to a request whose `Origin` is allowed additionally include:
 
 - `Access-Control-Allow-Origin: <that origin>` (never `*`, never an origin that is not on the allowlist)
-- `Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS`
+- `Access-Control-Allow-Methods: GET, HEAD, POST, PUT, DELETE, OPTIONS`
 - `Access-Control-Allow-Headers: Authorization, Content-Type, Range, If-Range, If-None-Match, Idempotency-Key, X-HDRT-Profile, X-HDRToys-Client, X-HDRToys-Image-Id, X-HDRToys-Render-Id, X-HDRToys-Variant-Id, X-HDRToys-Channel, X-HDRToys-Filename, X-HDRToys-Schema-Version`
-- `Access-Control-Expose-Headers: Content-Disposition, Content-Range, ETag, X-HDRT-Source-Revision, X-HDRT-Tier-Source, X-HDRT-Aux-Channel, Server-Timing`
+- `Access-Control-Expose-Headers: Content-Disposition, Content-Range, Content-Length, ETag, X-Content-SHA256, X-HDRT-Source-Revision, X-HDRT-Tier-Source, X-HDRT-Aux-Channel, X-HDRT-Artifact, Server-Timing`
 - `Access-Control-Allow-Private-Network: true` on a preflight that asks for it
 
 ## Origin Law
@@ -54,6 +54,18 @@ Auxiliary channels store disposable, pre-transform derived image buffers alongsi
 - **Upload (`PUT`):** Capped at `limits.maxAuxChannelBytes` (16 MiB, `413` `payload-too-large` if exceeded), verified against the JPEG (`FF D8 FF`) or 8-byte PNG (`\x89PNG\r\n\x1a\n`) signature (`415` `unsupported-media-type` on mismatch), committed atomically to `<sidecarRoot>/<rel>.<channel>.jpg` (JPEG) or `<sidecarRoot>/<rel>.<channel>.png` (PNG), and removes any stale opposite-format sibling under the same asset-channel lock. Responds `200 OK` with `{ ok: true, assetId, channel, bytes, contentType: "image/jpeg" | "image/png", etag }`.
 - **Fetch (`GET`):** Reads `<sidecarRoot>/<rel>.<channel>.{jpg,png}` first (preferring newest mtime when both exist), falling back to a read-only colocated `<photoFolder>/<rel>.<channel>.{jpg,png}`. Serves raw bytes with matching `Content-Type` (`image/jpeg` or `image/png`), strong quoted `ETag`, `Cache-Control: private, max-age=3600`, `X-HDRT-Aux-Channel: <channel>`, `If-None-Match` -> `304 Not Modified`, and `404` when absent.
 - **Delete (`DELETE`):** Removes only disposable sidecars under `<sidecarRoot>/<rel>.<channel>.{jpg,png}` and returns `200 OK` `{ ok: true, assetId, channel, deleted }`. Original media and colocated files in the source folder are never modified or removed.
+
+## Generalized Photo Artifacts (`/assets/{id}/artifacts/{artifact}`) & Content-Addressed `.cube` Blobs (`/blobs/cube/{sha256}`)
+
+Servers advertise support via `caps.photoArtifacts` (`types: ["depth", "denoised", "edit_thumbnail", "mask"]`, `namedMasks: true`, `cubeBlobs: true`) and payload limits (`limits.maxArtifactBytes`, `limits.maxDenoisedArtifactBytes`, `limits.maxMaskArtifactBytes`, `limits.maxCubeBlobBytes`) in `GET /capabilities`.
+
+- **Typed per-photo artifacts:** `depth` / `depth.png` / `depth.jpg`, `denoised` / `denoised.dng` / `denoised.exr`, `edit_thumbnail` / `edit_thumbnail.jpg`, and `mask` / `mask.{png,jpg}` / `mask.<id>[.{png,jpg}]` (`<id>` matching `^[a-z0-9][a-z0-9_-]{0,47}$`). `depth` and `edit_thumbnail` share the exact same on-disk files and locks as `/assets/{id}/aux/depth` and `/assets/{id}/edit-thumbnail` for 100% backward compatibility.
+- **Content-addressed `.cube` LUT blobs:** Stored under `<sidecarRoot>/blobs/cube/<sha256>.cube` (`sha256` strictly `^[0-9a-f]{64}$`). `PUT /blobs/cube/{sha256}` verifies `.cube` syntax (`415` on invalid LUT) and exact SHA-256 digest match (`422` `checksum-mismatch`). `GET`/`HEAD` emit `Cache-Control: private, max-age=31536000, immutable` and `ETag: "sha256-<sha256>"`.
+- **Originals are sacred:** Every write and delete operates strictly inside `<sidecarRoot>` via `os.Root`. Path traversal, symlink escapes, and unknown keys are rejected; source photo folders are never modified.
+
+## Cloud Depth & Denoise Inference Jobs (`/inference/*`)
+
+Servers advertise inference capability via `caps.inference` (`enabled`, `runner`, `gpu`, `tasks.depth`, `tasks.denoise`) in `GET /capabilities` after probing the configured external runner (`docs/INFERENCE_RUNNER.md`). Jobs reuse the same asynchronous lifecycle as server-side batch exports: `POST /inference/depth` or `POST /inference/denoise` (`202 Accepted`), poll `GET /inference/jobs/{jobId}`, stream SSE `GET /inference/jobs/{jobId}/events`, cancel `DELETE /inference/jobs/{jobId}`, and download committed artifacts via `GET /inference/jobs/{jobId}/items/{index}/result` or `/assets/{id}/artifacts/{artifactKey}`.
 
 ## Endpoints
 

@@ -94,6 +94,13 @@ func OpenRegularInRoot(rootPath, rel string) (*os.File, os.FileInfo, error) {
 	return openRegularInRoot(root, rel, -1)
 }
 
+// OpenRegularInOSRoot opens rel beneath an already-opened os.Root only if it
+// names a regular file of at most limit bytes (when limit >= 0) without
+// escaping root through any symbolic link.
+func OpenRegularInOSRoot(root *os.Root, rel string, limit int64) (*os.File, os.FileInfo, error) {
+	return openRegularInRoot(root, rel, limit)
+}
+
 // openRegularInRoot opens rel beneath root, requiring the opened file to be
 // the regular file Lstat saw (no swap in between). A negative limit means
 // no size limit.

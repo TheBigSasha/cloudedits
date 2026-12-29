@@ -13,7 +13,10 @@
     ├── DCIM/
     │   ├── IMG_0001.ARW.edits               # Canonical truth sidecar (hdrt: 1)
     │   ├── IMG_0001.ARW.edit_thumbnail.jpg  # Disposable edited preview JPEG (UltraHDR when HDR)
-    │   └── IMG_0001.ARW.depth.jpg           # Auxiliary channel sidecar (.depth.jpg default, or .depth.png)
+    │   ├── IMG_0001.ARW.depth.jpg           # Auxiliary depth artifact (.depth.jpg or .depth.png)
+    │   ├── IMG_0001.ARW.denoised.exr        # Denoised artifact (.denoised.dng or .denoised.exr)
+    │   └── IMG_0001.ARW.mask.sky.png        # Optional per-photo mask artifact (.mask[.<id>].{png,jpg})
+    ├── blobs/cube/                          # Content-addressed .cube LUT blobs (<sha256>.cube)
     ├── renders/                             # Optional uploaded rendered exports
     ├── .tmp/                                # Same-filesystem atomic rename staging
     └── .quarantine/                         # Corrupt .edits files moved here instead of silently dropped
@@ -146,5 +149,5 @@ If `<sidecarRoot>/<rel>.edits` exists but fails JSON or schema parsing, it is mo
 Disposable auxiliary channel images (starting with `depth`, stored as compressed 8-bit `.depth.jpg` by default or 16-bit `.depth.png`) live next to `.edits` inside `.hdrtoys/`:
 
 - **Canonical paths:** `<sidecarRoot>/<rel-posix-path>.<channel>.jpg` (JPEG) or `<sidecarRoot>/<rel-posix-path>.<channel>.png` (PNG), for example `.hdrtoys/DCIM/IMG_0001.ARW.depth.jpg`. When both exist, readers prefer the newest mtime.
-- **Colocated read fallback:** If no canonical file exists, readers fall back to a read-only colocated `<photoFolder>/<rel-posix-path>.<channel>.{jpg,png}`. Colocated auxiliary files are excluded from library scanning and are never indexed as standalone photos.
-- **Writes and deletes:** Writes always commit atomically into `<sidecarRoot>` via `<sidecarRoot>/.tmp/<uuid>` -> `fsync` -> `close` -> `rename` -> directory `fsync`, and remove any stale opposite-format sibling under the same asset-channel lock. Deletes remove only `<sidecarRoot>/<rel-posix-path>.<channel>.{jpg,png}`; source photo folders remain strictly read-only.
+- **Colocated read fallback:** If no canonical file exists, readers fall back to a read-only colocated `<photoFolder>/<rel-posix-path>.<channel>.{jpg,png}` (or `<rel>.denoised.{dng,exr}` / `<rel>.mask[.<id>].{png,jpg}` when accompanied by a valid hdr.toys `.meta.json`). Standalone user photos named like `Holiday.denoised.dng`, `Holiday.depth.jpg`, `Costume.mask.jpg`, or an own `IMG_0001.JPG.mask.jpg` without a `.meta.json` beside `IMG_0001.JPG` are never hidden.
+- **Source-revision binding, mtime preservation & writes:** Writes stage payloads into `<sidecarRoot>/.tmp/` without holding reader locks, then atomically commit both the artifact and a companion `<rel><suffix>.meta.json` carrying `sourceRevision`, `sourceContentHash` (SHA-256 of the source photo), and parsed dimensions for denoised outputs under the slot's write lock, enforcing any `If-Match` ETag precondition (`412 Precondition Failed` on mismatch) and removing stale opposite-format siblings. Reads accept an exact `sourceRevision` match or an identical `sourceContentHash` (so mtime-only changes from `touch`/copy/sync never hide user-painted masks or valid artifacts) while immediately invalidating artifacts when the source photo bytes are replaced. Deletes remove only files under `<sidecarRoot>`; source photo folders remain strictly read-only.

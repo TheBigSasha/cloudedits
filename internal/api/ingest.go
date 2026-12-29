@@ -57,18 +57,25 @@ type StorageOptions struct {
 	ExportDir string
 	// ExportCommand is the external renderer argv. Empty disables export.
 	ExportCommand []string
+	// InferenceCommand is the external depth/denoise inference runner argv.
+	// Empty disables dedicated inference unless ExportCommand advertises it.
+	InferenceCommand []string
 }
 
-// SetStorage swaps the configured write destinations in. A changed export
-// command is probed again.
+// SetStorage swaps the configured write destinations in. A changed export or
+// inference command is probed again.
 func (s *Server) SetStorage(o StorageOptions) {
 	o.ExportCommand = append([]string(nil), o.ExportCommand...)
+	o.InferenceCommand = append([]string(nil), o.InferenceCommand...)
 	s.storageMu.Lock()
 	prev := s.storage
 	s.storage = o
 	s.storageMu.Unlock()
 	if !equalArgv(prev.ExportCommand, o.ExportCommand) {
 		s.exports.reprobe(o.ExportCommand)
+	}
+	if !equalArgv(prev.InferenceCommand, o.InferenceCommand) {
+		s.inference.reprobe(o.InferenceCommand)
 	}
 }
 

@@ -90,6 +90,7 @@ type Server struct {
 	updateStatus  map[string]any
 	ingest        *ingestState
 	exports       *exportManager
+	inference     *inferenceManager
 	routes        []RouteSpec
 	mux           *http.ServeMux
 	handler       http.Handler
@@ -148,14 +149,17 @@ func New(opts Options) (*Server, error) {
 		v1Clock:   hlc.NewClock("v1", func() time.Time { return time.UnixMilli(1) }),
 		streamSem: make(chan struct{}, maxConcurrentStreams),
 		storage: StorageOptions{
-			ImportDir:     opts.Storage.ImportDir,
-			ExportDir:     opts.Storage.ExportDir,
-			ExportCommand: append([]string(nil), opts.Storage.ExportCommand...),
+			ImportDir:        opts.Storage.ImportDir,
+			ExportDir:        opts.Storage.ExportDir,
+			ExportCommand:    append([]string(nil), opts.Storage.ExportCommand...),
+			InferenceCommand: append([]string(nil), opts.Storage.InferenceCommand...),
 		},
-		ingest:  newIngestState(),
-		exports: newExportManager(),
+		ingest:    newIngestState(),
+		exports:   newExportManager(),
+		inference: newInferenceManager(),
 	}
 	s.hydrateExportJobs()
+	s.hydrateInferenceJobs()
 
 	routes := s.coreRoutes()
 	routes = append(routes, s.extraRoutes()...)
@@ -252,6 +256,11 @@ func (s *Server) coreRoutes() []RouteSpec {
 		{Method: http.MethodGet, Pattern: "/assets/{id}/aux/{channel}", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 4, Handler: s.handleGetAuxChannel},
 		{Method: http.MethodPut, Pattern: "/assets/{id}/aux/{channel}", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 30, Handler: s.handlePutAuxChannel},
 		{Method: http.MethodDelete, Pattern: "/assets/{id}/aux/{channel}", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 20, Handler: s.handleDeleteAuxChannel},
+		{Method: http.MethodGet, Pattern: "/assets/{id}/artifacts", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 6, Handler: s.handleListAssetArtifacts},
+		{Method: http.MethodHead, Pattern: "/assets/{id}/artifacts/{artifact}", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 4, Handler: s.handleHeadAssetArtifact},
+		{Method: http.MethodGet, Pattern: "/assets/{id}/artifacts/{artifact}", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 4, Handler: s.handleGetAssetArtifact},
+		{Method: http.MethodPut, Pattern: "/assets/{id}/artifacts/{artifact}", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 30, Handler: s.handlePutAssetArtifact},
+		{Method: http.MethodDelete, Pattern: "/assets/{id}/artifacts/{artifact}", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 20, Handler: s.handleDeleteAssetArtifact},
 		{Method: http.MethodPost, Pattern: "/assets/{id}/renders", Auth: auth.AuthAuthenticated, Permission: auth.PermVariantsWrite, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 35, Handler: s.handlePostRender},
 		{Method: http.MethodGet, Pattern: "/assets/{id}/renders", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeAsset, SLOBudgetMs: 5, Handler: s.handleListRenders},
 
@@ -278,6 +287,21 @@ func (s *Server) coreRoutes() []RouteSpec {
 		{Method: http.MethodGet, Pattern: "/presets/{presetId}", Auth: auth.AuthAuthenticated, Permission: auth.PermLibraryRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 3, Handler: s.handleGetPreset},
 		{Method: http.MethodPut, Pattern: "/presets/{presetId}", Auth: auth.AuthAuthenticated, Permission: auth.PermEditsWrite, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 30, Handler: s.handlePutPreset},
 		{Method: http.MethodDelete, Pattern: "/presets/{presetId}", Auth: auth.AuthAuthenticated, Permission: auth.PermEditsWrite, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 20, Handler: s.handleDeletePreset},
+
+		{Method: http.MethodGet, Pattern: "/blobs/cube", Auth: auth.AuthAuthenticated, Permission: auth.PermLibraryRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 4, Handler: s.handleListCubeBlobs},
+		{Method: http.MethodPost, Pattern: "/blobs/cube", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 30, Handler: s.handlePostCubeBlob},
+		{Method: http.MethodHead, Pattern: "/blobs/cube/{sha256}", Auth: auth.AuthAuthenticated, Permission: auth.PermLibraryRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 4, Handler: s.handleHeadCubeBlob},
+		{Method: http.MethodGet, Pattern: "/blobs/cube/{sha256}", Auth: auth.AuthAuthenticated, Permission: auth.PermLibraryRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 4, Handler: s.handleGetCubeBlob},
+		{Method: http.MethodPut, Pattern: "/blobs/cube/{sha256}", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 30, Handler: s.handlePutCubeBlob},
+		{Method: http.MethodDelete, Pattern: "/blobs/cube/{sha256}", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 20, Handler: s.handleDeleteCubeBlob},
+
+		{Method: http.MethodPost, Pattern: "/inference/depth", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 10, Handler: s.handleCreateDepthJob},
+		{Method: http.MethodPost, Pattern: "/inference/denoise", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 10, Handler: s.handleCreateDenoiseJob},
+		{Method: http.MethodGet, Pattern: "/inference/jobs", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 3, Handler: s.handleListInferenceJobs},
+		{Method: http.MethodGet, Pattern: "/inference/jobs/{jobId}", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 2, Handler: s.handleGetInferenceJob},
+		{Method: http.MethodDelete, Pattern: "/inference/jobs/{jobId}", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 3, Handler: s.handleDeleteInferenceJob},
+		{Method: http.MethodGet, Pattern: "/inference/jobs/{jobId}/events", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 3, Handler: s.handleInferenceJobEvents},
+		{Method: http.MethodGet, Pattern: "/inference/jobs/{jobId}/items/{index}/result", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 4, Handler: s.handleGetInferenceItemResult},
 	}
 }
 
@@ -375,9 +399,9 @@ func (s *Server) withHeadersLaw(next http.Handler) http.Handler {
 				return
 			}
 			h.Set("Access-Control-Allow-Origin", origin)
-			h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+			h.Set("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, DELETE, OPTIONS")
 			h.Set("Access-Control-Allow-Headers", corsAllowHeaders)
-			h.Set("Access-Control-Expose-Headers", "Content-Disposition, Content-Range, ETag, X-HDRT-Source-Revision, X-HDRT-Tier-Source, X-HDRT-Aux-Channel, Server-Timing")
+			h.Set("Access-Control-Expose-Headers", "Content-Disposition, Content-Range, Content-Length, ETag, X-Content-SHA256, X-HDRT-Source-Revision, X-HDRT-Tier-Source, X-HDRT-Aux-Channel, X-HDRT-Artifact, Server-Timing")
 		}
 
 		if r.Method == http.MethodOptions {
@@ -537,6 +561,7 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 		"thumbnails":        "server",
 		"editThumbnails":    "server",
 		"auxiliaryChannels": true,
+		"photoArtifacts":    s.photoArtifactsCaps(),
 		"ratings":           true,
 		"colorLabels":       true,
 		"keywords":          true,
@@ -552,6 +577,7 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 		"presets":           true,
 		"ingest":            s.ingestCaps(),
 		"serverExport":      s.serverExportCaps(),
+		"inference":         s.inferenceCaps(),
 		"blobs":             []string{"t0", "t1", "t2", "original"},
 		"facets":            true,
 		"exifIndex":         true,
@@ -583,15 +609,20 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 		"permissions": perms,
 		"auth":        s.gate.Describe(),
 		"limits": map[string]any{
-			"maxOpsBatch":           maxOpsBatch,
-			"maxOpsBodyBytes":       maxOpsBodyBytes,
-			"maxRangeLimit":         maxRangeLimit,
-			"maxCursorLimit":        maxCursorLimit,
-			"maxEditThumbnailBytes": maxEditThumbnailBytes,
-			"maxAuxChannelBytes":    MaxAuxChannelBytes,
-			"maxRenderBytes":        maxRenderBytes,
-			"maxImportBatch":        maxImportBatch,
-			"maxExportBatch":        maxExportBatch,
+			"maxOpsBatch":              maxOpsBatch,
+			"maxOpsBodyBytes":          maxOpsBodyBytes,
+			"maxRangeLimit":            maxRangeLimit,
+			"maxCursorLimit":           maxCursorLimit,
+			"maxEditThumbnailBytes":    maxEditThumbnailBytes,
+			"maxAuxChannelBytes":       MaxAuxChannelBytes,
+			"maxArtifactBytes":         MaxDenoisedArtifactBytes,
+			"maxDenoisedArtifactBytes": MaxDenoisedArtifactBytes,
+			"maxMaskArtifactBytes":     MaxMaskArtifactBytes,
+			"maxCubeBlobBytes":         MaxCubeBlobBytes,
+			"maxRenderBytes":           maxRenderBytes,
+			"maxImportBatch":           maxImportBatch,
+			"maxExportBatch":           maxExportBatch,
+			"maxInferenceBatch":        maxInferenceBatch,
 		},
 		"library": lib,
 	})
@@ -880,10 +911,17 @@ func (s *Server) handleAssetBlob(w http.ResponseWriter, r *http.Request) {
 		s.serveOriginal(w, r, asset, src, info)
 		return
 	}
+	liveRev, revErr := index.SourceRevisionOf(src, info)
+	if revErr != nil {
+		liveRev = asset.SourceRevision
+	}
 	_ = src.Close()
 
 	editThumbPath, _ := sidecar.EditThumbnailPath(asset.SidecarRoot, asset.RelPath)
-	res, err := s.thumbs.Resolve(r.Context(), asset.AbsPath, asset.SourceRevision, editThumbPath, tier)
+	if editThumbPath != "" && !s.idx.Sidecars().IsEditThumbnailFreshWithOptions(asset.SidecarRoot, asset.RelPath, liveSourceReadOptions(asset, liveRev, info)) {
+		editThumbPath = ""
+	}
+	res, err := s.thumbs.Resolve(r.Context(), asset.AbsPath, liveRev, editThumbPath, tier)
 	if errors.Is(err, thumb.ErrOverloaded) {
 		w.Header().Set("Retry-After", "1")
 		writeError(w, http.StatusTooManyRequests, "thumbnail worker pool saturated")
@@ -902,7 +940,7 @@ func (s *Server) handleAssetBlob(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("ETag", res.ETag)
-	w.Header().Set("X-HDRT-Source-Revision", asset.SourceRevision)
+	w.Header().Set("X-HDRT-Source-Revision", liveRev)
 	w.Header().Set("X-HDRT-Tier-Source", res.TierSource)
 	w.Header().Set("Cache-Control", "private, max-age=3600, stale-while-revalidate=86400")
 
@@ -1325,6 +1363,15 @@ func (s *Server) handlePutEditThumbnail(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	liveRev, liveHash, srcInfo, err := liveSourceRevisionAndHash(asset)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "source file missing")
+		return
+	}
+	if want := requestedSourceRevision(r); want != "" && want != liveRev {
+		writeSourceRevisionConflict(w, liveRev, "source photo has a different revision than requested")
+		return
+	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, maxEditThumbnailBytes)
 	data, err := io.ReadAll(r.Body)
@@ -1342,18 +1389,52 @@ func (s *Server) handlePutEditThumbnail(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	if _, err := s.idx.Sidecars().WriteEditThumbnail(asset.SidecarRoot, asset.RelPath, data); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+	writeOpts := sidecar.PhotoArtifactWriteOptions{
+		SourceRevision:    liveRev,
+		SourceContentHash: liveHash,
+		IfMatch:           r.Header.Get("If-Match"),
+		FolderRoot:        asset.FolderRoot,
+		ReadOptions: sidecar.PhotoArtifactReadOptions{
+			SourceRevision:    liveRev,
+			SourceModTime:     srcInfo.ModTime(),
+			SourceContentHash: func() (string, error) { return liveHash, nil },
+		},
+		Precommit: func() error {
+			curRev, _, rErr := liveSourceRevision(asset)
+			if rErr != nil {
+				return rErr
+			}
+			if curRev != liveRev {
+				return &sourceRevisionConflictError{CurrentRevision: curRev}
+			}
+			return nil
+		},
+	}
+	if _, err := s.idx.Sidecars().WriteEditThumbnailWithOptions(asset.SidecarRoot, asset.RelPath, data, writeOpts); err != nil {
+		var (
+			preErr  *sidecar.PreconditionFailedError
+			revConf *sourceRevisionConflictError
+		)
+		switch {
+		case errors.As(err, &preErr):
+			writePreconditionFailed(w, liveRev, preErr.CurrentETag, "edit thumbnail changed since it was read")
+		case errors.As(err, &revConf):
+			writeSourceRevisionConflict(w, revConf.CurrentRevision, "source photo changed while edit thumbnail was uploading")
+		default:
+			writeError(w, http.StatusInternalServerError, err.Error())
+		}
 		return
 	}
 	// The preview is stored; a journal that cannot be appended only delays
 	// other clients until the next folder scan notices the new file.
 	_ = s.idx.NoteEditThumbnail(r.Context(), asset)
+	w.Header().Set("X-HDRT-Source-Revision", liveRev)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":         true,
-		"assetId":    asset.ID,
-		"tierSource": "edit-thumbnail",
-		"sizeBytes":  len(data),
+		"ok":             true,
+		"assetId":        asset.ID,
+		"tierSource":     "edit-thumbnail",
+		"sizeBytes":      len(data),
+		"sourceRevision": liveRev,
 	})
 }
 
@@ -1391,7 +1472,17 @@ func (s *Server) handleGetAuxChannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	data, _, err := s.idx.Sidecars().ReadAuxChannel(asset.FolderRoot, asset.SidecarRoot, asset.RelPath, channel)
+	liveRev, srcInfo, err := liveSourceRevision(asset)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "source file missing")
+		return
+	}
+	if want := requestedSourceRevision(r); want != "" && want != liveRev {
+		writeSourceRevisionConflict(w, liveRev, "source photo has a different revision than requested")
+		return
+	}
+
+	data, _, err := s.idx.Sidecars().ReadAuxChannelWithOptions(asset.FolderRoot, asset.SidecarRoot, asset.RelPath, channel, liveSourceReadOptions(asset, liveRev, srcInfo))
 	if errors.Is(err, sidecar.ErrInvalidAuxChannel) {
 		writeError(w, http.StatusBadRequest, "invalid auxiliary channel")
 		return
@@ -1415,6 +1506,7 @@ func (s *Server) handleGetAuxChannel(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("ETag", etag)
 	w.Header().Set("Cache-Control", "private, max-age=3600")
 	w.Header().Set("X-HDRT-Aux-Channel", channel)
+	w.Header().Set("X-HDRT-Source-Revision", liveRev)
 	if ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
 		w.WriteHeader(http.StatusNotModified)
 		return
@@ -1442,6 +1534,16 @@ func (s *Server) handlePutAuxChannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	liveRev, liveHash, srcInfo, err := liveSourceRevisionAndHash(asset)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "source file missing")
+		return
+	}
+	if want := requestedSourceRevision(r); want != "" && want != liveRev {
+		writeSourceRevisionConflict(w, liveRev, "source photo has a different revision than requested")
+		return
+	}
+
 	r.Body = http.MaxBytesReader(w, r.Body, MaxAuxChannelBytes)
 	data, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -1459,29 +1561,59 @@ func (s *Server) handlePutAuxChannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, err := s.idx.Sidecars().WriteAuxChannel(asset.SidecarRoot, asset.RelPath, channel, data); err != nil {
-		if errors.Is(err, sidecar.ErrInvalidAuxChannel) {
+	writeOpts := sidecar.PhotoArtifactWriteOptions{
+		SourceRevision:    liveRev,
+		SourceContentHash: liveHash,
+		IfMatch:           r.Header.Get("If-Match"),
+		FolderRoot:        asset.FolderRoot,
+		ReadOptions: sidecar.PhotoArtifactReadOptions{
+			SourceRevision:    liveRev,
+			SourceModTime:     srcInfo.ModTime(),
+			SourceContentHash: func() (string, error) { return liveHash, nil },
+		},
+		Precommit: func() error {
+			curRev, _, rErr := liveSourceRevision(asset)
+			if rErr != nil {
+				return rErr
+			}
+			if curRev != liveRev {
+				return &sourceRevisionConflictError{CurrentRevision: curRev}
+			}
+			return nil
+		},
+	}
+	if _, err := s.idx.Sidecars().WriteAuxChannelWithOptions(asset.SidecarRoot, asset.RelPath, channel, data, writeOpts); err != nil {
+		var (
+			preErr  *sidecar.PreconditionFailedError
+			revConf *sourceRevisionConflictError
+		)
+		switch {
+		case errors.Is(err, sidecar.ErrInvalidAuxChannel):
 			writeError(w, http.StatusBadRequest, "invalid auxiliary channel")
-			return
-		}
-		if errors.Is(err, sidecar.ErrUnsupportedAuxFormat) {
+		case errors.Is(err, sidecar.ErrUnsupportedAuxFormat):
 			writeError(w, http.StatusUnsupportedMediaType, "auxiliary channel must be a valid JPEG or PNG")
-			return
+		case errors.As(err, &preErr):
+			writePreconditionFailed(w, liveRev, preErr.CurrentETag, "auxiliary channel changed since it was read")
+		case errors.As(err, &revConf):
+			writeSourceRevisionConflict(w, revConf.CurrentRevision, "source photo changed while auxiliary channel was uploading")
+		default:
+			writeError(w, http.StatusInternalServerError, err.Error())
 		}
-		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 
 	etag := auxChannelETag(data)
 	w.Header().Set("ETag", etag)
 	w.Header().Set("X-HDRT-Aux-Channel", channel)
+	w.Header().Set("X-HDRT-Source-Revision", liveRev)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":          true,
-		"assetId":     asset.ID,
-		"channel":     channel,
-		"bytes":       len(data),
-		"contentType": contentType,
-		"etag":        etag,
+		"ok":             true,
+		"assetId":        asset.ID,
+		"channel":        channel,
+		"bytes":          len(data),
+		"contentType":    contentType,
+		"etag":           etag,
+		"sourceRevision": liveRev,
 	})
 }
 

@@ -278,6 +278,8 @@ func cmdSetup(args []string) int {
 	exportDir := fs.String("export-dir", "", "optional destination folder for server-side batch exports (default: <folder>/.hdrtoys/exports)")
 	var exportCmd stringSliceFlag
 	fs.Var(&exportCmd, "export-command", "external export runner command argument (repeatable, or JSON string array)")
+	var inferenceCmd stringSliceFlag
+	fs.Var(&inferenceCmd, "inference-command", "external depth/denoise inference runner command argument (repeatable, or JSON string array)")
 	authKeyStdin := fs.Bool("tailscale-auth-key-stdin", false, "read one-time Tailscale auth key from stdin")
 	ownerUserID := fs.Int64("owner-user-id", 0, "pin the Tailscale numeric UserID authorized as owner (required for tagged auth keys; also CLOUDEDITS_OWNER_USER_ID)")
 	installSvc := fs.Bool("install-service", false, "install and start a per-user service (launchd, systemd --user or a Task Scheduler logon task) that runs serve with this config")
@@ -327,6 +329,13 @@ func cmdSetup(args []string) int {
 		}
 		cfg.ExportCommand = parsed
 	}
+	if len(inferenceCmd) > 0 {
+		parsed, err := parseExportCommand(inferenceCmd)
+		if err != nil {
+			return failOut(*jsonOut, exitUsage, "invalid inference-command", err)
+		}
+		cfg.InferenceCommand = parsed
+	}
 	if err := config.Save(cfg); err != nil {
 		return failOut(*jsonOut, exitStorage, "save config failed", err)
 	}
@@ -356,6 +365,9 @@ func cmdSetup(args []string) int {
 	}
 	if len(cfg.ExportCommand) > 0 {
 		res["exportCommand"] = cfg.ExportCommand
+	}
+	if len(cfg.InferenceCommand) > 0 {
+		res["inferenceCommand"] = cfg.InferenceCommand
 	}
 	code := exitOK
 	var human []string
@@ -465,6 +477,8 @@ func cmdServe(args []string) int {
 	exportDir := fs.String("export-dir", strings.TrimSpace(os.Getenv("CLOUDEDITS_EXPORT_DIR")), "optional destination folder for server-side batch exports (default: <folder>/.hdrtoys/exports)")
 	var exportCmd stringSliceFlag
 	fs.Var(&exportCmd, "export-command", "external export runner command argument (repeatable, or JSON string array; also CLOUDEDITS_EXPORT_COMMAND)")
+	var inferenceCmd stringSliceFlag
+	fs.Var(&inferenceCmd, "inference-command", "external depth/denoise inference runner command argument (repeatable, or JSON string array; also CLOUDEDITS_INFERENCE_COMMAND)")
 	scratchName := fs.String("scratch-name", "", "optional scratch library label advertised in /capabilities")
 	requireToken := fs.Bool("require-token", false, "require Authorization: Bearer token on authenticated endpoints")
 	token := fs.String("token", strings.TrimSpace(os.Getenv("CLOUDEDITS_TOKEN")), "static bearer token (prefer the CLOUDEDITS_TOKEN environment variable: flags are visible to other local users)")
@@ -564,6 +578,24 @@ func cmdServe(args []string) int {
 		}
 		cliExportCmd = parsed
 		cfg.ExportCommand = parsed
+	}
+	var cliInferenceCmd []string
+	if len(inferenceCmd) > 0 {
+		parsed, err := parseExportCommand(inferenceCmd)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "inference-command: %v\n", err)
+			return exitUsage
+		}
+		cliInferenceCmd = parsed
+		cfg.InferenceCommand = parsed
+	} else if envCmd := strings.TrimSpace(os.Getenv("CLOUDEDITS_INFERENCE_COMMAND")); envCmd != "" {
+		parsed, err := parseExportCommand([]string{envCmd})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "CLOUDEDITS_INFERENCE_COMMAND: %v\n", err)
+			return exitUsage
+		}
+		cliInferenceCmd = parsed
+		cfg.InferenceCommand = parsed
 	}
 
 	// One process per data dir: it owns the tailnet identity and the index.
@@ -710,9 +742,10 @@ func cmdServe(args []string) int {
 		Handoffs:       handoff.NewStore(5 * time.Minute),
 		Gate:           gate,
 		Storage: api.StorageOptions{
-			ImportDir:     cfg.ImportDir,
-			ExportDir:     cfg.ExportDir,
-			ExportCommand: cfg.ExportCommand,
+			ImportDir:        cfg.ImportDir,
+			ExportDir:        cfg.ExportDir,
+			ExportCommand:    cfg.ExportCommand,
+			InferenceCommand: cfg.InferenceCommand,
 		},
 	})
 	if err != nil {
@@ -741,9 +774,10 @@ func cmdServe(args []string) int {
 	applyConfig := func(next *config.Config) {
 		applyGate(next)
 		storage := api.StorageOptions{
-			ImportDir:     next.ImportDir,
-			ExportDir:     next.ExportDir,
-			ExportCommand: next.ExportCommand,
+			ImportDir:        next.ImportDir,
+			ExportDir:        next.ExportDir,
+			ExportCommand:    next.ExportCommand,
+			InferenceCommand: next.InferenceCommand,
 		}
 		if cliImportDir != "" {
 			storage.ImportDir = cfg.ImportDir
@@ -753,6 +787,9 @@ func cmdServe(args []string) int {
 		}
 		if len(cliExportCmd) > 0 {
 			storage.ExportCommand = cliExportCmd
+		}
+		if len(cliInferenceCmd) > 0 {
+			storage.InferenceCommand = cliInferenceCmd
 		}
 		apiSrv.SetStorage(storage)
 	}

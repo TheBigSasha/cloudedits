@@ -234,11 +234,9 @@ func TestAuxChannelBesidePhotoIsNotAnAsset(t *testing.T) {
 		"IMG_0001.JPG.depth.jpg",
 		"IMG_0001.ARW.DEPTH.JPG",
 		"DCIM/a.jpg.depth.jpg",
-		"scene.depth.jpg",
 		"IMG_0001.JPG.depth.png",
 		"IMG_0001.ARW.DEPTH.PNG",
 		"DCIM/a.jpg.depth.png",
-		"scene.depth.png",
 	} {
 		if !IsAuxChannelName(name) {
 			t.Errorf("IsAuxChannelName(%q) = false, want true", name)
@@ -248,7 +246,18 @@ func TestAuxChannelBesidePhotoIsNotAnAsset(t *testing.T) {
 		}
 	}
 
-	for _, name := range []string{"depth.jpg", "depth.png", "photo.png", "my.photo.jpg", "my.photo.png", "IMG_0001.JPG"} {
+	for _, name := range []string{
+		"depth.jpg",
+		"depth.png",
+		"Holiday.depth.jpg",
+		"Holiday.depth.png",
+		"scene.depth.jpg",
+		"scene.depth.png",
+		"photo.png",
+		"my.photo.jpg",
+		"my.photo.png",
+		"IMG_0001.JPG",
+	} {
 		if IsAuxChannelName(name) {
 			t.Errorf("IsAuxChannelName(%q) = true, want false", name)
 		}

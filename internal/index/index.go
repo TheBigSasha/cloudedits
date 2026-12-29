@@ -13,6 +13,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -31,6 +33,7 @@ import (
 	"github.com/thebigsasha/cloudedits/internal/hlc"
 	"github.com/thebigsasha/cloudedits/internal/runstate"
 	"github.com/thebigsasha/cloudedits/internal/sidecar"
+	"github.com/thebigsasha/cloudedits/internal/thumb"
 )
 
 // Asset represents one indexed photo or RAW file.
@@ -676,7 +679,10 @@ CREATE INDEX IF NOT EXISTS idx_keywords_kw ON asset_keywords(keyword, asset_id);
 	if err := migrateEXIFSchema(db); err != nil {
 		return err
 	}
-	return migrateExportsSchema(db)
+	if err := migrateExportsSchema(db); err != nil {
+		return err
+	}
+	return migrateInferenceSchema(db)
 }
 
 func buildWhere(f Filter) (clause string, args []any) {
@@ -1829,6 +1835,39 @@ func (idx *Index) ResetIndex(ctx context.Context) error {
 	idx.writeMu.Unlock()
 
 	return idx.ScanAll(ctx)
+}
+
+// SourceRevisionOf computes the source revision of an opened file, matching
+// the exact revision computed during folder scanning.
+func SourceRevisionOf(f *os.File, info fs.FileInfo) (string, error) {
+	prefix := make([]byte, thumb.SourcePrefixBytes)
+	n, err := f.ReadAt(prefix, 0)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", err
+	}
+	return computeSourceRevisionFromPrefix(info.Size(), info.ModTime().UTC().UnixNano(), prefix[:n]), nil
+}
+
+// SourceContentHashOf computes the lowercase hex SHA-256 digest of the entire
+// source file f via ReadAt without disturbing f's read offset. Used to
+// distinguish mtime-only changes (touch/copy/sync) from genuine source
+// replacements so user-painted masks and valid artifacts survive date changes.
+func SourceContentHashOf(f *os.File, size int64) (string, error) {
+	if f == nil {
+		return "", errors.New("nil source file")
+	}
+	if size < 0 {
+		info, err := f.Stat()
+		if err != nil {
+			return "", err
+		}
+		size = info.Size()
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, io.NewSectionReader(f, 0, size)); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func computeSourceRevisionFromPrefix(size, mtimeNs int64, prefix []byte) string {

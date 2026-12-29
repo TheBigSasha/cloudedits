@@ -990,6 +990,9 @@ func decodeConfigWithPrefix(prefix []byte, tail io.Reader, ra io.ReaderAt) (widt
 	return 0, 0
 }
 
+// SourcePrefixBytes is how much of a file's beginning its source revision covers.
+const SourcePrefixBytes = 4096
+
 // AssetProbe holds header metadata gathered in a single open during scanning.
 type AssetProbe struct {
 	Width        int
@@ -1014,11 +1017,11 @@ func ProbeAsset(filePath string) AssetProbe {
 	hdr := buf[:n]
 
 	if n > 0 {
-		out.SourcePrefix = hdr[:min(n, 4096)]
+		out.SourcePrefix = hdr[:min(n, SourcePrefixBytes)]
 		out.HasGainMap = HasUltraHDRGainMap(hdr[:min(n, 64*1024)])
 	}
 	out.EXIF = probeEXIFFromHeader(hdr, f)
-	out.Width, out.Height = decodeConfigWithPrefix(hdr, f, f)
+	out.Width, out.Height = probeFileDimensions(hdr, f)
 	return out
 }
 
@@ -1038,8 +1041,60 @@ func ProbeImageHeader(filePath string) (width, height int, hasGainMap bool) {
 	if n > 0 {
 		hasGainMap = HasUltraHDRGainMap(slice)
 	}
-	width, height = decodeConfigWithPrefix(slice, f, f)
+	width, height = probeFileDimensions(slice, f)
 	return width, height, hasGainMap
+}
+
+// ProbeFileDimensions reads full-resolution pixel dimensions from an already-open
+// media file without decoding full pixel buffers or disturbing f's read offset.
+// For OpenEXR and TIFF/DNG/RAW containers it parses full-resolution headers
+// directly rather than falling back to IFD0 preview thumbnails.
+func ProbeFileDimensions(f *os.File) (int, int) {
+	if f == nil {
+		return 0, 0
+	}
+	info, err := f.Stat()
+	if err != nil || info.Size() <= 0 {
+		return 0, 0
+	}
+	hdrLen := min(info.Size(), int64(64*1024))
+	hdr := make([]byte, hdrLen)
+	n, _ := f.ReadAt(hdr, 0)
+	hdr = hdr[:n]
+	if n == 0 {
+		return 0, 0
+	}
+	switch {
+	case formats.IsEXRMagic(hdr):
+		if w, h, ok := formats.ParseEXRDimensions(f, info.Size()); ok {
+			return w, h
+		}
+		return 0, 0
+	case formats.IsTIFFMagic(hdr):
+		if w, h, ok := formats.ParseTIFFDimensions(f, info.Size()); ok {
+			return w, h
+		}
+		return 0, 0
+	}
+	return decodeConfigWithPrefix(hdr, io.NewSectionReader(f, int64(n), info.Size()-int64(n)), f)
+}
+
+func probeFileDimensions(hdr []byte, f *os.File) (int, int) {
+	if info, err := f.Stat(); err == nil && info.Size() > 0 {
+		switch {
+		case formats.IsEXRMagic(hdr):
+			if w, h, ok := formats.ParseEXRDimensions(f, info.Size()); ok {
+				return w, h
+			}
+			return 0, 0
+		case formats.IsTIFFMagic(hdr):
+			if w, h, ok := formats.ParseTIFFDimensions(f, info.Size()); ok {
+				return w, h
+			}
+			return 0, 0
+		}
+	}
+	return decodeConfigWithPrefix(hdr, f, f)
 }
 
 // HasUltraHDRGainMap detects UltraHDR / ISO 21496-1 gain-map metadata markers.
