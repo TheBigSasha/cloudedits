@@ -91,6 +91,7 @@ type Server struct {
 	ingest        *ingestState
 	exports       *exportManager
 	inference     *inferenceManager
+	combine       *combineManager
 	routes        []RouteSpec
 	mux           *http.ServeMux
 	handler       http.Handler
@@ -153,12 +154,14 @@ func New(opts Options) (*Server, error) {
 			ExportDir:        opts.Storage.ExportDir,
 			ExportCommand:    append([]string(nil), opts.Storage.ExportCommand...),
 			InferenceCommand: append([]string(nil), opts.Storage.InferenceCommand...),
+			CombineCommand:   append([]string(nil), opts.Storage.CombineCommand...),
 			Models:           cloneModelsConfig(opts.Storage.Models),
 			DataDir:          opts.Storage.DataDir,
 		},
 		ingest:    newIngestState(),
 		exports:   newExportManager(),
 		inference: newInferenceManager(),
+		combine:   newCombineManager(),
 	}
 	s.hydrateExportJobs()
 	s.hydrateInferenceJobs()
@@ -304,6 +307,13 @@ func (s *Server) coreRoutes() []RouteSpec {
 		{Method: http.MethodDelete, Pattern: "/inference/jobs/{jobId}", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 3, Handler: s.handleDeleteInferenceJob},
 		{Method: http.MethodGet, Pattern: "/inference/jobs/{jobId}/events", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 3, Handler: s.handleInferenceJobEvents},
 		{Method: http.MethodGet, Pattern: "/inference/jobs/{jobId}/items/{index}/result", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 4, Handler: s.handleGetInferenceItemResult},
+
+		{Method: http.MethodPost, Pattern: "/combine", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 10, Handler: s.handleCreateCombine},
+		{Method: http.MethodGet, Pattern: "/combine/{jobId}", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 2, Handler: s.handleGetCombine},
+		{Method: http.MethodDelete, Pattern: "/combine/{jobId}", Auth: auth.AuthAuthenticated, Permission: auth.PermMediaWrite, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 3, Handler: s.handleDeleteCombine},
+		{Method: http.MethodGet, Pattern: "/combine/{jobId}/events", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 3, Handler: s.handleCombineEvents},
+		{Method: http.MethodGet, Pattern: "/combine/{jobId}/result", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 4, Handler: s.handleGetCombineResult},
+		{Method: http.MethodGet, Pattern: "/combine/{jobId}/depth", Auth: auth.AuthAuthenticated, Permission: auth.PermAssetRead, ResourceScope: auth.ScopeLibrary, SLOBudgetMs: 4, Handler: s.handleGetCombineDepth},
 	}
 }
 
@@ -580,6 +590,7 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 		"ingest":            s.ingestCaps(),
 		"serverExport":      s.serverExportCaps(),
 		"inference":         s.inferenceCaps(),
+		"combine":           s.combineCaps(),
 		"blobs":             []string{"t0", "t1", "t2", "original"},
 		"facets":            true,
 		"exifIndex":         true,

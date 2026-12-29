@@ -86,6 +86,12 @@ Each endpoint's SLO is derived in two steps:
 | `DELETE /inference/jobs/{jobId}` | In-memory cancel signal + state update; zero disk I/O | 5 ms | 0.03 ms | **3 ms** |
 | `GET /inference/jobs/{jobId}/events` | SSE initial snapshot flush (TTFB); zero disk I/O | 5 ms | 0.15 ms | **3 ms** |
 | `GET /inference/jobs/{jobId}/items/{index}/result` | Direct `http.ServeContent` streaming of committed photo artifact (TTFB) | 10 ms | 0.25 ms | **4 ms** |
+| `POST /combine` | Asset PK lookups + JSON combine manifest write + async runner spawn | 20 ms | 2.00 ms | **10 ms** |
+| `GET /combine/{jobId}` | In-memory combine job state snapshot under lock; zero disk I/O | 2 ms | 0.02 ms | **2 ms** |
+| `DELETE /combine/{jobId}` | In-memory combine cancel signal + state update; zero disk I/O | 5 ms | 0.03 ms | **3 ms** |
+| `GET /combine/{jobId}/events` | SSE initial snapshot flush (TTFB); zero disk I/O | 5 ms | 0.15 ms | **3 ms** |
+| `GET /combine/{jobId}/result` | Direct `http.ServeContent` streaming of completed combine EXR (TTFB) | 10 ms | 0.15 ms | **4 ms** |
+| `GET /combine/{jobId}/depth` | Direct `http.ServeContent` streaming of completed combine depth EXR (TTFB) | 10 ms | 0.15 ms | **4 ms** |
 
 ## Dev-Only Test Endpoints (`-tags dev_apis`, Loopback Only)
 
