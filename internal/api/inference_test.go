@@ -625,6 +625,9 @@ func TestInferenceKilledAndCancelledJobsCleanUpStagingFiles(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(photosDir, "shot.jpg"), testJPEGWithDims(t, 80, 60, color.RGBA{1, 2, 3, 255}), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(photosDir, "preview-only.dng"), api.SampleMultiIFDDNG(16, 9, 6000, 4000)[:62], 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(photosDir, "unknown.cr3"), []byte{0, 0, 0, 24, 'f', 't', 'y', 'p', 'c', 'r', 'x', ' ', 0, 0, 0, 1}, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -632,7 +635,7 @@ func TestInferenceKilledAndCancelledJobsCleanUpStagingFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	jpgID := index.MakeAssetID("main", "shot.jpg")
-	cr3ID := index.MakeAssetID("main", "unknown.cr3")
+
 	stagingBase := filepath.Join(photosDir, ".hdrtoys", ".tmp", "inference")
 
 	// Submit job whose runner gets SIGKILL'd mid-write -> must fail & clean up staging dir.
@@ -687,13 +690,15 @@ func TestInferenceKilledAndCancelledJobsCleanUpStagingFiles(t *testing.T) {
 		t.Fatalf("cancelled job left staging directory behind: err=%v", err)
 	}
 
-	// 3. Denoise on unknown-dimension CR3 returns 422 and leaks zero staging dirs.
-	cr3Body, _ := json.Marshal(map[string]any{"assetId": cr3ID, "options": map[string]any{"format": "exr"}})
-	cr3Rec := doReq(t, srv, http.MethodPost, "/inference/denoise", cr3Body, map[string]string{"Content-Type": "application/json"})
-	if cr3Rec.Code != http.StatusUnprocessableEntity || !strings.Contains(cr3Rec.Body.String(), "denoised-dimension-mismatch") {
-		t.Fatalf("POST /inference/denoise on unknown-dim CR3: code=%d body=%s, want 422 denoised-dimension-mismatch", cr3Rec.Code, cr3Rec.Body.String())
-	}
-	if entries, err := os.ReadDir(stagingBase); err == nil && len(entries) > 0 {
-		t.Fatalf("expected 0 leftover staging dirs in %s, got %d", stagingBase, len(entries))
+	// Unknown source dimensions must fail before a runner or staging directory is created.
+	for _, name := range []string{"unknown.cr3", "preview-only.dng"} {
+		request, _ := json.Marshal(map[string]any{"assetId": index.MakeAssetID("main", name), "options": map[string]any{"format": "exr"}})
+		response := doReq(t, srv, http.MethodPost, "/inference/denoise", request, map[string]string{"Content-Type": "application/json"})
+		if response.Code != http.StatusUnprocessableEntity || !strings.Contains(response.Body.String(), "denoised-dimension-mismatch") {
+			t.Fatalf("denoise %s: code=%d body=%s, want 422 denoised-dimension-mismatch", name, response.Code, response.Body.String())
+		}
+		if entries, err := os.ReadDir(stagingBase); err == nil && len(entries) > 0 {
+			t.Fatalf("expected 0 leftover staging dirs in %s, got %d", stagingBase, len(entries))
+		}
 	}
 }

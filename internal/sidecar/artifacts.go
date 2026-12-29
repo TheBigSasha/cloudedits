@@ -752,7 +752,7 @@ func (s *Store) stageAndCommitPhotoArtifact(
 	}
 
 	// 5. Acquire per-slot write lock ONLY for the instant atomic commit:
-	// precommit check -> If-Match CAS check -> rename payload -> rename metadata -> remove stale siblings.
+	// precommit check -> If-Match CAS check -> install metadata -> rename payload -> remove stale siblings.
 	lk := s.lockFor(lockKey)
 	lk.mu.Lock()
 	defer lk.mu.Unlock()
@@ -772,17 +772,45 @@ func (s *Store) stageAndCommitPhotoArtifact(
 		}
 	}
 
-	if err := root.Rename(tmpRel, relTarget); err != nil {
-		return nil, fmt.Errorf("atomic rename: %w", err)
+	// Hold the slot lock across both renames. Commit the payload last so a
+	// refused metadata update cannot destroy the previous painted mask.
+	metaTarget := relTarget + artifactMetaSuffix
+	backup := ""
+	if info, statErr := root.Lstat(metaTarget); statErr == nil {
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("artifact metadata is not a regular file")
+		}
+		backup = tmpRel + ".previous-meta"
+		if err := root.Rename(metaTarget, backup); err != nil {
+			return nil, fmt.Errorf("preserve artifact metadata: %w", err)
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return nil, fmt.Errorf("inspect artifact metadata: %w", statErr)
 	}
-	renamed = true
+	rollback := func(cause error) error {
+		var restoreErr error
+		if backup != "" {
+			restoreErr = root.Rename(backup, metaTarget)
+		} else if metaRenamed {
+			restoreErr = root.Remove(metaTarget)
+		}
+		if restoreErr != nil {
+			return errors.Join(cause, fmt.Errorf("restore artifact metadata: %w", restoreErr))
+		}
+		return cause
+	}
 	if tmpMetaRel != "" {
-		if err := root.Rename(tmpMetaRel, relTarget+artifactMetaSuffix); err != nil {
-			return nil, fmt.Errorf("atomic rename metadata: %w", err)
+		if err := root.Rename(tmpMetaRel, metaTarget); err != nil {
+			return nil, rollback(fmt.Errorf("atomic rename metadata: %w", err))
 		}
 		metaRenamed = true
-	} else {
-		_ = root.Remove(relTarget + artifactMetaSuffix)
+	}
+	if err := root.Rename(tmpRel, relTarget); err != nil {
+		return nil, rollback(fmt.Errorf("atomic rename: %w", err))
+	}
+	renamed = true
+	if backup != "" {
+		_ = root.Remove(backup)
 	}
 	if err := cleanupSiblingArtifactsInRoot(root, sidecarRoot, relPosix, suffix, spec.AllFamilySuffixes); err != nil {
 		return nil, err

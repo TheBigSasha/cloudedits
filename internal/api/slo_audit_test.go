@@ -264,6 +264,18 @@ func newSLOHarness(t *testing.T, assetCount int) *sloHarness {
 	}
 
 	// Seed recipe, variant, edit-thumbnail, aux channel, render, handoff, preset, import session, and export job.
+	// POST timings end when the server accepts a job. Keep the index and
+	// temporary folders alive until the mock runners finish writing.
+	t.Cleanup(func() {
+		deadline := time.Now().Add(10 * time.Second)
+		for srv.ActiveInferenceCount() != 0 || srv.ActiveExportCount() != 0 {
+			if time.Now().After(deadline) {
+				t.Error("mock runners still active after SLO audit")
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
 	h.seedFixtures(t)
 	return h
 }

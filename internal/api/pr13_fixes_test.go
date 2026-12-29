@@ -348,7 +348,7 @@ func TestDenoisedArtifactFullSizeGuard(t *testing.T) {
 	}
 }
 
-func sampleMultiIFDDNG(previewW, previewH, fullW, fullH uint32) []byte {
+func SampleMultiIFDDNG(previewW, previewH, fullW, fullH uint32) []byte {
 	var dng bytes.Buffer
 	dng.Write([]byte{'I', 'I'})
 	_ = binary.Write(&dng, binary.LittleEndian, uint16(42))
@@ -390,6 +390,7 @@ func TestDenoisedRefusesUnknownSourceDimensionsAndRemeasuresOldDNGIndexRows(t *t
 	}{
 		{"shot.cr3", []byte{0x00, 0x00, 0x00, 0x18, 'f', 't', 'y', 'p', 'c', 'r', 'x', ' ', 0, 0, 0, 1}},
 		{"shot.raf", []byte("FUJIFILMCCD-RAW 0201FF00000000000000")},
+		{"preview-only.dng", SampleMultiIFDDNG(16, 9, 6000, 4000)[:62]},
 		{"shot.heic", []byte{0x00, 0x00, 0x00, 0x18, 'f', 't', 'y', 'p', 'h', 'e', 'i', 'c', 0, 0, 0, 0}},
 		{"shot.jxl", []byte{0xFF, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}},
 		{"shot.avif", []byte{0x00, 0x00, 0x00, 0x18, 'f', 't', 'y', 'p', 'a', 'v', 'i', 'f', 0, 0, 0, 0}},
@@ -428,7 +429,7 @@ func TestDenoisedRefusesUnknownSourceDimensionsAndRemeasuresOldDNGIndexRows(t *t
 		t.Fatal(err)
 	}
 	dngPath := filepath.Join(photos, "RAW_0001.DNG")
-	if err := os.WriteFile(dngPath, sampleMultiIFDDNG(256, 171, 6000, 4000), 0o644); err != nil {
+	if err := os.WriteFile(dngPath, SampleMultiIFDDNG(256, 171, 6000, 4000), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	dbPath := filepath.Join(root, "index.db")
