@@ -13,12 +13,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/thebigsasha/cloudedits/internal/config"
 	"github.com/thebigsasha/cloudedits/internal/index"
+	"github.com/thebigsasha/cloudedits/internal/models"
 	"github.com/thebigsasha/cloudedits/internal/sidecar"
 )
 
@@ -38,13 +41,16 @@ type inferenceGPUInfo struct {
 }
 
 type inferenceTaskProbe struct {
-	Available     bool     `json:"available"`
-	Reason        string   `json:"reason,omitempty"`
-	Message       string   `json:"message,omitempty"`
-	Models        []string `json:"models"`
-	DefaultModel  string   `json:"defaultModel,omitempty"`
-	OutputFormats []string `json:"outputFormats"`
-	DefaultFormat string   `json:"defaultFormat,omitempty"`
+	Available       bool     `json:"available"`
+	Reason          string   `json:"reason,omitempty"`
+	Message         string   `json:"message,omitempty"`
+	Models          []string `json:"models"`
+	DefaultModel    string   `json:"defaultModel,omitempty"`
+	OutputFormats   []string `json:"outputFormats"`
+	DefaultFormat   string   `json:"defaultFormat,omitempty"`
+	SelectedModel   string   `json:"selectedModel,omitempty"`
+	Backend         string   `json:"backend,omitempty"`
+	InstalledModels []string `json:"installedModels,omitempty"`
 }
 
 type inferenceProbeResult struct {
@@ -523,8 +529,11 @@ func normalizeTaskProbe(task string, in inferenceTaskProbe, fallbackReason strin
 		return out
 	}
 	defModel := strings.TrimSpace(in.DefaultModel)
-	if defModel == "" && len(models) > 0 {
+	if len(models) > 0 && !seenModel[defModel] {
 		defModel = models[0]
+		if task == inferenceTaskDepth && seenModel["depth-anything-v2-small"] {
+			defModel = "depth-anything-v2-small"
+		}
 	}
 	out.DefaultModel = defModel
 
@@ -835,8 +844,7 @@ func (s *Server) getOrLoadInferenceJob(ctx context.Context, jobID string) *infer
 	return inferenceJobFromRecord(*rec)
 }
 
-func (s *Server) resolveInferenceProbe() ([]string, inferenceProbeState) {
-	opts := s.storageOpts()
+func (s *Server) resolveInferenceProbe(opts StorageOptions) ([]string, inferenceProbeState) {
 	if len(opts.InferenceCommand) > 0 && strings.TrimSpace(opts.InferenceCommand[0]) != "" {
 		return opts.InferenceCommand, s.inference.getProbe(opts.InferenceCommand)
 	}
@@ -855,8 +863,38 @@ func (s *Server) resolveInferenceProbe() ([]string, inferenceProbeState) {
 	}
 }
 
+func cloneModelsConfig(m *config.ModelsConfig) *config.ModelsConfig {
+	if m == nil {
+		return nil
+	}
+	cp := &config.ModelsConfig{ModelsDir: m.ModelsDir}
+	if len(m.Tasks) > 0 {
+		cp.Tasks = make(map[string]config.TaskModelConfig, len(m.Tasks))
+		for k, v := range m.Tasks {
+			cp.Tasks[k] = v
+		}
+	}
+	return cp
+}
+
+// Apply setup choices to a copy of the runner probe. A configured model
+// can become unavailable between restarts, so only use advertised choices.
+func configuredTask(task string, tp inferenceTaskProbe, cfg *config.ModelsConfig) inferenceTaskProbe {
+	if cfg == nil {
+		return tp
+	}
+	sel := cfg.Tasks[task]
+	tp.SelectedModel = strings.TrimSpace(sel.Model)
+	tp.Backend = strings.TrimSpace(sel.Backend)
+	if tp.Available && slices.Contains(tp.Models, tp.SelectedModel) {
+		tp.DefaultModel = tp.SelectedModel
+	}
+	return tp
+}
+
 func (s *Server) inferenceCaps() map[string]any {
-	_, st := s.resolveInferenceProbe()
+	opts := s.storageOpts()
+	_, st := s.resolveInferenceProbe(opts)
 	gpu := map[string]any{"available": st.gpu.Available}
 	if st.gpu.Adapter != "" {
 		gpu["adapter"] = st.gpu.Adapter
@@ -866,6 +904,24 @@ func (s *Server) inferenceCaps() map[string]any {
 	}
 	depth := st.tasks[inferenceTaskDepth]
 	denoise := st.tasks[inferenceTaskDenoise]
+	applyLocalModelMeta := func(taskName string, tp *inferenceTaskProbe, installed []models.InstalledModel) {
+		*tp = configuredTask(taskName, *tp, opts.Models)
+		for _, m := range installed {
+			if string(m.Task) == taskName {
+				tp.InstalledModels = append(tp.InstalledModels, m.ID)
+			}
+		}
+	}
+	var installed []models.InstalledModel
+	if opts.DataDir != "" || (opts.Models != nil && strings.TrimSpace(opts.Models.ModelsDir) != "") {
+		configured := ""
+		if opts.Models != nil {
+			configured = opts.Models.ModelsDir
+		}
+		installed = models.ListInstalled(models.ResolveModelsDir(opts.DataDir, configured))
+	}
+	applyLocalModelMeta(inferenceTaskDepth, &depth, installed)
+	applyLocalModelMeta(inferenceTaskDenoise, &denoise, installed)
 	enabled := st.ok && (depth.Available || denoise.Available)
 
 	out := map[string]any{
@@ -1154,7 +1210,8 @@ func (s *Server) handleCreateDenoiseJob(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleCreateInferenceJob(w http.ResponseWriter, r *http.Request, task string) {
-	cmd, probe := s.resolveInferenceProbe()
+	opts := s.storageOpts()
+	cmd, probe := s.resolveInferenceProbe(opts)
 	if len(cmd) == 0 || strings.TrimSpace(cmd[0]) == "" {
 		writeAPIError(w, http.StatusConflict, "inference-cli-unconfigured", "Server-side inference is not configured on this server.")
 		return
@@ -1163,7 +1220,7 @@ func (s *Server) handleCreateInferenceJob(w http.ResponseWriter, r *http.Request
 		writeAPIError(w, http.StatusConflict, "probe-failed", "Inference runner probe failed: "+probe.errMsg)
 		return
 	}
-	taskProbe := probe.tasks[task]
+	taskProbe := configuredTask(task, probe.tasks[task], opts.Models)
 	if !taskProbe.Available {
 		msg := fmt.Sprintf("Inference task %q is not available on this server", task)
 		if taskProbe.Message != "" {

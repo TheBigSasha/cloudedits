@@ -85,3 +85,37 @@ With a 10-second timeout. Exit code `0` with one JSON object on stdout:
   - `{"event":"progress"}` — optional heartbeat forwarded to SSE subscribers.
   - `{"event":"finished"}` — job complete.
 - Cancellation sends `SIGTERM` followed by `SIGKILL` after 5 seconds. The staging directory is removed once the job reaches a terminal state.
+
+## 3. Local Model Directory & Hardware-Aware Defaults
+
+Local weights for `depth` and `denoise` are completely optional and stored under `<modelsDir>/<task>/<modelId>/` (default `<dataDir>/models/<task>/<modelId>/`), alongside a `.model.json` metadata record containing the verified SHA-256 digest and byte size.
+
+`cloudedits models recommend` (and the optional card in the loopback setup wizard) probes available GPU memory with bounded timeouts and picks a default tier:
+
+| Hardware | Tier | Depth | Denoise |
+| --- | --- | --- | --- |
+| `>= 12 GB` VRAM or `>= 24 GB` Apple unified RAM | `large` | `depth-anything-v2-large` | `drunet-gat-large` |
+| `>= 6 GB` VRAM or `>= 16 GB` Apple unified RAM | `standard` | `depth-anything-v2-base` | `drunet-gat-base` |
+| `< 6 GB` VRAM or unknown | `compact` | `depth-anything-v2-small` | `drunet-gat-small` |
+
+Selections are stored in an optional, backwards-compatible `models` block in `config.json`:
+
+```json
+{
+  "models": {
+    "modelsDir": "",
+    "tasks": {
+      "depth": { "model": "depth-anything-v2-base", "backend": "local" },
+      "denoise": { "model": "drunet-gat-base", "backend": "local" }
+    }
+  }
+}
+```
+
+- A request's explicit model takes precedence. Otherwise the server uses the configured selection if the runner advertises it, then the runner's supported default. Without a valid default, depth prefers `depth-anything-v2-small` when available. Other tasks fall back to the first advertised model. A saved selection alone never enables an unavailable task.
+- `GET /capabilities` surfaces `selectedModel`, `backend`, and `installedModels` inside `caps.inference.tasks.{depth,denoise}` without exposing any local filesystem paths.
+- Upstream download URLs and SHA-256 checksums are intentionally unpinned in this build. Attempting to install without a pinned source returns `download-not-configured` rather than skipping verification. Operators can install verified weights from a local pinned manifest via `cloudedits models install --manifest manifest.json <id...>`.
+
+### Extending the `tasks` / `backend` Seam
+
+The `models.tasks.<task>.{model, backend}` configuration shape is designed to grow cleanly when future tasks (such as infill or diffusion) or additional backends (such as ComfyUI or remote API providers) are implemented, without requiring breaking changes to `config.json` or `GET /capabilities`.

@@ -60,6 +60,13 @@ type StorageOptions struct {
 	// InferenceCommand is the external depth/denoise inference runner argv.
 	// Empty disables dedicated inference unless ExportCommand advertises it.
 	InferenceCommand []string
+	// Models stores optional local model selections/directory overrides used to
+	// surface selected and installed models in GET /capabilities without
+	// exposing local filesystem paths.
+	Models *config.ModelsConfig
+	// DataDir resolves the default <dataDir>/models directory internally.
+	// Never exposed in HTTP responses.
+	DataDir string
 }
 
 // SetStorage swaps the configured write destinations in. A changed export or
@@ -67,6 +74,7 @@ type StorageOptions struct {
 func (s *Server) SetStorage(o StorageOptions) {
 	o.ExportCommand = append([]string(nil), o.ExportCommand...)
 	o.InferenceCommand = append([]string(nil), o.InferenceCommand...)
+	o.Models = cloneModelsConfig(o.Models)
 	s.storageMu.Lock()
 	prev := s.storage
 	s.storage = o

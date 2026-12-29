@@ -94,6 +94,8 @@ func run(args []string) int {
 		return cmdDoctor(rest)
 	case "folders":
 		return cmdFolders(rest)
+	case "models":
+		return cmdModels(rest)
 	case "pin":
 		return cmdPIN(rest)
 	case "qr":
@@ -132,6 +134,7 @@ Commands:
   status       Show library config, folders, and index summary (--json)
   doctor       Check folders, sidecars, index, tailnet, server, MagicDNS, HTTPS (exit 0/3/4, --json)
   folders      Manage configured photo folders: list | add <dir> | remove <dir|id>
+  models       Optional depth/denoise AI models: list | recommend | install [--preset auto|compact|standard|large] | remove <id>
   pin          Set, clear, or check the optional 4-6 digit library PIN: set (reads stdin) | clear | status
   qr           Print terminal UTF-8 QR code for library or asset (--asset <id>)
   docker-init  Generate docker-compose.yml and .env.example for NAS/Docker
@@ -746,6 +749,8 @@ func cmdServe(args []string) int {
 			ExportDir:        cfg.ExportDir,
 			ExportCommand:    cfg.ExportCommand,
 			InferenceCommand: cfg.InferenceCommand,
+			Models:           cfg.CloneModels(),
+			DataDir:          cfg.DataDir,
 		},
 	})
 	if err != nil {
@@ -778,6 +783,8 @@ func cmdServe(args []string) int {
 			ExportDir:        next.ExportDir,
 			ExportCommand:    next.ExportCommand,
 			InferenceCommand: next.InferenceCommand,
+			Models:           next.CloneModels(),
+			DataDir:          next.DataDir,
 		}
 		if cliImportDir != "" {
 			storage.ImportDir = cfg.ImportDir
@@ -1235,6 +1242,7 @@ func runDoctor(ctx context.Context, dataDir, probeURL string) []doctorCheck {
 	if probeURL != "" {
 		add(probeCapabilities(ctx, "http_probe", probeURL))
 	}
+	add(doctorModelsCheck(ctx, cfg))
 	return checks
 }
 

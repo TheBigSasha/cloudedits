@@ -153,6 +153,8 @@ func New(opts Options) (*Server, error) {
 			ExportDir:        opts.Storage.ExportDir,
 			ExportCommand:    append([]string(nil), opts.Storage.ExportCommand...),
 			InferenceCommand: append([]string(nil), opts.Storage.InferenceCommand...),
+			Models:           cloneModelsConfig(opts.Storage.Models),
+			DataDir:          opts.Storage.DataDir,
 		},
 		ingest:    newIngestState(),
 		exports:   newExportManager(),
