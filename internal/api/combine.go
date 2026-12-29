@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -197,17 +198,19 @@ func (j *combineJob) broadcastLocked(eventName string) {
 }
 
 type combineManager struct {
-	mu    sync.Mutex
-	probe combineProbeState
-	jobs  map[string]*combineJob
-	order []string
-	sem   chan struct{}
+	mu        sync.Mutex
+	probe     combineProbeState
+	jobs      map[string]*combineJob
+	order     []string
+	sem       chan struct{}
+	removeDir func(string) error
 }
 
 func newCombineManager() *combineManager {
 	return &combineManager{
-		jobs: map[string]*combineJob{},
-		sem:  make(chan struct{}, 1),
+		jobs:      map[string]*combineJob{},
+		sem:       make(chan struct{}, 1),
+		removeDir: os.RemoveAll,
 	}
 }
 
@@ -310,8 +313,8 @@ func runCombineProbe(cmd []string) combineProbeState {
 }
 
 func (m *combineManager) addJob(j *combineJob) {
+	var evictedDirs []string
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.jobs[j.status.JobID] = j
 	m.order = append(m.order, j.status.JobID)
 	for len(m.order) > maxCombineJobsKept {
@@ -325,10 +328,14 @@ func (m *combineManager) addJob(j *combineJob) {
 			}
 			old.mu.Lock()
 			term := old.terminal() && len(old.subs) == 0
+			dir := old.jobDir
 			old.mu.Unlock()
 			if term {
 				delete(m.jobs, id)
 				m.order = append(m.order[:i], m.order[i+1:]...)
+				if dir != "" {
+					evictedDirs = append(evictedDirs, dir)
+				}
 				evicted = true
 				break
 			}
@@ -336,6 +343,15 @@ func (m *combineManager) addJob(j *combineJob) {
 		if !evicted {
 			break
 		}
+	}
+	removeFn := m.removeDir
+	m.mu.Unlock()
+
+	if removeFn == nil {
+		removeFn = os.RemoveAll
+	}
+	for _, dir := range evictedDirs {
+		_ = removeFn(dir)
 	}
 }
 

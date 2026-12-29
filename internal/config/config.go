@@ -77,6 +77,10 @@ type Config struct {
 	// denoise inference jobs (see docs/INFERENCE_RUNNER.md). Empty disables
 	// dedicated inference unless ExportCommand advertises inference in --probe.
 	InferenceCommand []string `json:"inferenceCommand,omitempty"`
+	// CombineCommand is the external CLI runner argv for server-side
+	// multi-image combine and stitch jobs. Empty disables dedicated combine
+	// unless ExportCommand advertises combine in --probe.
+	CombineCommand []string `json:"combineCommand,omitempty"`
 	// Models stores optional local AI model directory and per-task selections
 	// (depth, denoise) using an extensible tasks/backend shape.
 	Models *ModelsConfig `json:"models,omitempty"`

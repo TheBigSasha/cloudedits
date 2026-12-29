@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -356,5 +357,141 @@ func TestServerCombineUnifiedRunnerCancelValidationAndCorruptFailClosed(t *testi
 	_ = json.Unmarshal(delRec.Body.Bytes(), &slowJob)
 	if slowJob.Status != "cancelled" {
 		t.Fatalf("expected cancelled, got %q", slowJob.Status)
+	}
+}
+
+func writeFastShellCombineRunner(t *testing.T) []string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell mock combine runner runs on unix")
+	}
+	dir := t.TempDir()
+	script := filepath.Join(dir, "fast-combine.sh")
+	sh := `#!/bin/sh
+set -eu
+if [ "${1:-}" = "--probe" ]; then
+  printf '{"available":true,"ops":["mean"],"maxFrames":8}\n'
+  exit 0
+fi
+if [ "${1:-}" = "--combine" ]; then
+  manifest="$2"
+  out="$(sed -n 's/.*"outputPath"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$manifest")"
+  printf '\166\057\061\001\002\000\000\000FAST' > "$out"
+  printf '{"stage":"done","done":2,"total":2}\n'
+  exit 0
+fi
+exit 2
+`
+	if err := os.WriteFile(script, []byte(sh), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return []string{"/bin/sh", script}
+}
+
+func TestServerCombineEvictionCleansUpJobDirs(t *testing.T) {
+	cmd := writeFastShellCombineRunner(t)
+	exportDir := t.TempDir()
+	srv, idx, photosDir := newTestServerWithStorage(t, api.StorageOptions{
+		ExportDir:      exportDir,
+		CombineCommand: cmd,
+	})
+	for _, name := range []string{"e1.jpg", "e2.jpg"} {
+		if err := os.WriteFile(filepath.Join(photosDir, name), []byte{0xff, 0xd8, 0xff, 0xd9}, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := idx.ScanAll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	assets, _, err := idx.Range(context.Background(), index.Filter{Sort: "name", Dir: "asc"}, 0, 10)
+	if err != nil || len(assets) < 2 {
+		t.Fatalf("expected >=2 assets, got len=%d err=%v", len(assets), err)
+	}
+	reqBody, _ := json.Marshal(map[string]any{
+		"op":       "mean",
+		"assetIds": []string{assets[0].ID, assets[1].ID},
+	})
+
+	const totalJobs = 52
+	jobIDs := make([]string, 0, totalJobs)
+	var wg sync.WaitGroup
+	stopReaders := make(chan struct{})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stopReaders:
+				return
+			default:
+				_ = srv.ActiveCombineCount()
+				time.Sleep(time.Millisecond)
+			}
+		}
+	}()
+	defer func() {
+		close(stopReaders)
+		wg.Wait()
+	}()
+
+	for i := 0; i < totalJobs; i++ {
+		postRec := doReq(t, srv, http.MethodPost, "/combine", reqBody, map[string]string{"Content-Type": "application/json"})
+		if postRec.Code != http.StatusAccepted {
+			t.Fatalf("job %d POST /combine: %d %s", i, postRec.Code, postRec.Body.String())
+		}
+		var started struct {
+			JobID string `json:"jobId"`
+		}
+		if err := json.Unmarshal(postRec.Body.Bytes(), &started); err != nil {
+			t.Fatal(err)
+		}
+		jobIDs = append(jobIDs, started.JobID)
+
+		deadline := time.Now().Add(5 * time.Second)
+		done := false
+		for time.Now().Before(deadline) {
+			poll := doReq(t, srv, http.MethodGet, "/combine/"+started.JobID, nil, nil)
+			if poll.Code != http.StatusOK {
+				t.Fatalf("job %d GET /combine/%s: %d", i, started.JobID, poll.Code)
+			}
+			var st struct {
+				Status string `json:"status"`
+				Error  string `json:"error"`
+			}
+			_ = json.Unmarshal(poll.Body.Bytes(), &st)
+			if st.Status == "completed" {
+				done = true
+				break
+			}
+			if st.Status == "failed" {
+				t.Fatalf("job %d failed: %s", i, st.Error)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if !done {
+			t.Fatalf("job %d (%s) did not complete", i, started.JobID)
+		}
+	}
+
+	// The first 2 terminal jobs must have been evicted and their staging dirs removed on disk.
+	for _, evictedID := range jobIDs[:2] {
+		if rec := doReq(t, srv, http.MethodGet, "/combine/"+evictedID, nil, nil); rec.Code != http.StatusNotFound {
+			t.Fatalf("expected evicted job %s to return 404, got %d", evictedID, rec.Code)
+		}
+		evictedDir := filepath.Join(exportDir, ".combine", evictedID)
+		if _, err := os.Stat(evictedDir); !os.IsNotExist(err) {
+			t.Fatalf("expected evicted job dir %s to be removed on disk, stat err=%v", evictedDir, err)
+		}
+	}
+
+	// The newest job must still be tracked and downloadable from disk.
+	newestID := jobIDs[len(jobIDs)-1]
+	newestDir := filepath.Join(exportDir, ".combine", newestID)
+	if _, err := os.Stat(newestDir); err != nil {
+		t.Fatalf("expected retained job dir %s to exist: %v", newestDir, err)
+	}
+	resRec := doReq(t, srv, http.MethodGet, "/combine/"+newestID+"/result", nil, nil)
+	if resRec.Code != http.StatusOK || !bytes.HasPrefix(resRec.Body.Bytes(), []byte{0x76, 0x2f, 0x31, 0x01}) {
+		t.Fatalf("expected retained job %s /result 200 EXR, got %d", newestID, resRec.Code)
 	}
 }

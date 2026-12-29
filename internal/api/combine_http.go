@@ -158,6 +158,11 @@ func (s *Server) handleCreateCombine(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) runCombineJob(ctx context.Context, job *combineJob, cmd []string, manifestPath string) {
+	defer func() {
+		if job.cancel != nil {
+			job.cancel()
+		}
+	}()
 	select {
 	case s.combine.sem <- struct{}{}:
 		defer func() { <-s.combine.sem }()
@@ -184,6 +189,7 @@ func (s *Server) runCombineJob(ctx context.Context, job *combineJob, cmd []strin
 
 	args := append(append([]string(nil), cmd[1:]...), "--combine", manifestPath)
 	c := exec.CommandContext(ctx, cmd[0], args...)
+	c.WaitDelay = 2 * time.Second
 	stdout, err := c.StdoutPipe()
 	if err != nil {
 		s.failCombineJob(job, "prepare combine runner stdout: "+err.Error())
