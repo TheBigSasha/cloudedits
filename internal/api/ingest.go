@@ -60,6 +60,9 @@ type StorageOptions struct {
 	// InferenceCommand is the external depth/denoise inference runner argv.
 	// Empty disables dedicated inference unless ExportCommand advertises it.
 	InferenceCommand []string
+	// CombineCommand is the external multi-image combine/stitch runner argv.
+	// Empty disables dedicated combine unless ExportCommand advertises it.
+	CombineCommand []string
 	// Models stores optional local model selections/directory overrides used to
 	// surface selected and installed models in GET /capabilities without
 	// exposing local filesystem paths.
@@ -69,11 +72,12 @@ type StorageOptions struct {
 	DataDir string
 }
 
-// SetStorage swaps the configured write destinations in. A changed export or
-// inference command is probed again.
+// SetStorage swaps the configured write destinations in. A changed export,
+// inference, or combine command is probed again.
 func (s *Server) SetStorage(o StorageOptions) {
 	o.ExportCommand = append([]string(nil), o.ExportCommand...)
 	o.InferenceCommand = append([]string(nil), o.InferenceCommand...)
+	o.CombineCommand = append([]string(nil), o.CombineCommand...)
 	o.Models = cloneModelsConfig(o.Models)
 	s.storageMu.Lock()
 	prev := s.storage
@@ -84,6 +88,9 @@ func (s *Server) SetStorage(o StorageOptions) {
 	}
 	if !equalArgv(prev.InferenceCommand, o.InferenceCommand) {
 		s.inference.reprobe(o.InferenceCommand)
+	}
+	if !equalArgv(prev.CombineCommand, o.CombineCommand) {
+		s.combine.reprobe(o.CombineCommand)
 	}
 }
 

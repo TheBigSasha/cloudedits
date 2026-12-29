@@ -49,6 +49,7 @@ type exportProbeResult struct {
 	Backend   string                `json:"backend,omitempty"`
 	Formats   []string              `json:"formats"`
 	Inference *inferenceProbeResult `json:"inference,omitempty"`
+	Combine   *combineProbeResult   `json:"combine,omitempty"`
 }
 
 type exportProbeState struct {

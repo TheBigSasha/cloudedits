@@ -283,6 +283,8 @@ func cmdSetup(args []string) int {
 	fs.Var(&exportCmd, "export-command", "external export runner command argument (repeatable, or JSON string array)")
 	var inferenceCmd stringSliceFlag
 	fs.Var(&inferenceCmd, "inference-command", "external depth/denoise inference runner command argument (repeatable, or JSON string array)")
+	var combineCmd stringSliceFlag
+	fs.Var(&combineCmd, "combine-command", "external multi-image combine/stitch runner command argument (repeatable, or JSON string array)")
 	authKeyStdin := fs.Bool("tailscale-auth-key-stdin", false, "read one-time Tailscale auth key from stdin")
 	ownerUserID := fs.Int64("owner-user-id", 0, "pin the Tailscale numeric UserID authorized as owner (required for tagged auth keys; also CLOUDEDITS_OWNER_USER_ID)")
 	installSvc := fs.Bool("install-service", false, "install and start a per-user service (launchd, systemd --user or a Task Scheduler logon task) that runs serve with this config")
@@ -339,6 +341,13 @@ func cmdSetup(args []string) int {
 		}
 		cfg.InferenceCommand = parsed
 	}
+	if len(combineCmd) > 0 {
+		parsed, err := parseExportCommand(combineCmd)
+		if err != nil {
+			return failOut(*jsonOut, exitUsage, "invalid combine-command", err)
+		}
+		cfg.CombineCommand = parsed
+	}
 	if err := config.Save(cfg); err != nil {
 		return failOut(*jsonOut, exitStorage, "save config failed", err)
 	}
@@ -371,6 +380,9 @@ func cmdSetup(args []string) int {
 	}
 	if len(cfg.InferenceCommand) > 0 {
 		res["inferenceCommand"] = cfg.InferenceCommand
+	}
+	if len(cfg.CombineCommand) > 0 {
+		res["combineCommand"] = cfg.CombineCommand
 	}
 	code := exitOK
 	var human []string
@@ -482,6 +494,8 @@ func cmdServe(args []string) int {
 	fs.Var(&exportCmd, "export-command", "external export runner command argument (repeatable, or JSON string array; also CLOUDEDITS_EXPORT_COMMAND)")
 	var inferenceCmd stringSliceFlag
 	fs.Var(&inferenceCmd, "inference-command", "external depth/denoise inference runner command argument (repeatable, or JSON string array; also CLOUDEDITS_INFERENCE_COMMAND)")
+	var combineCmd stringSliceFlag
+	fs.Var(&combineCmd, "combine-command", "external multi-image combine/stitch runner command argument (repeatable, or JSON string array; also CLOUDEDITS_COMBINE_COMMAND)")
 	scratchName := fs.String("scratch-name", "", "optional scratch library label advertised in /capabilities")
 	requireToken := fs.Bool("require-token", false, "require Authorization: Bearer token on authenticated endpoints")
 	token := fs.String("token", strings.TrimSpace(os.Getenv("CLOUDEDITS_TOKEN")), "static bearer token (prefer the CLOUDEDITS_TOKEN environment variable: flags are visible to other local users)")
@@ -599,6 +613,24 @@ func cmdServe(args []string) int {
 		}
 		cliInferenceCmd = parsed
 		cfg.InferenceCommand = parsed
+	}
+	var cliCombineCmd []string
+	if len(combineCmd) > 0 {
+		parsed, err := parseExportCommand(combineCmd)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "combine-command: %v\n", err)
+			return exitUsage
+		}
+		cliCombineCmd = parsed
+		cfg.CombineCommand = parsed
+	} else if envCmd := strings.TrimSpace(os.Getenv("CLOUDEDITS_COMBINE_COMMAND")); envCmd != "" {
+		parsed, err := parseExportCommand([]string{envCmd})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "CLOUDEDITS_COMBINE_COMMAND: %v\n", err)
+			return exitUsage
+		}
+		cliCombineCmd = parsed
+		cfg.CombineCommand = parsed
 	}
 
 	// One process per data dir: it owns the tailnet identity and the index.
@@ -749,6 +781,7 @@ func cmdServe(args []string) int {
 			ExportDir:        cfg.ExportDir,
 			ExportCommand:    cfg.ExportCommand,
 			InferenceCommand: cfg.InferenceCommand,
+			CombineCommand:   cfg.CombineCommand,
 			Models:           cfg.CloneModels(),
 			DataDir:          cfg.DataDir,
 		},
@@ -783,6 +816,7 @@ func cmdServe(args []string) int {
 			ExportDir:        next.ExportDir,
 			ExportCommand:    next.ExportCommand,
 			InferenceCommand: next.InferenceCommand,
+			CombineCommand:   next.CombineCommand,
 			Models:           next.CloneModels(),
 			DataDir:          next.DataDir,
 		}
@@ -797,6 +831,9 @@ func cmdServe(args []string) int {
 		}
 		if len(cliInferenceCmd) > 0 {
 			storage.InferenceCommand = cliInferenceCmd
+		}
+		if len(cliCombineCmd) > 0 {
+			storage.CombineCommand = cliCombineCmd
 		}
 		apiSrv.SetStorage(storage)
 	}

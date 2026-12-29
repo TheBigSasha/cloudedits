@@ -2518,3 +2518,104 @@ paths:
           description: Invalid item index
         "404":
           description: Inference job, item, or committed output artifact not found
+  /combine:
+    post:
+      summary: Enqueue an asynchronous server-side multi-image combine or stitch job (mean, median, hdr-merge, focus-stack, panorama)
+      security:
+        - BearerAuth: []
+      responses:
+        "202":
+          description: Combine job queued
+        "400":
+          description: Invalid op, frame count, or request payload
+        "404":
+          description: Referenced source asset not found
+        "409":
+          description: Combine runner unconfigured or unavailable
+  /combine/{jobId}:
+    get:
+      summary: Get server-side combine job status, stats, and optional persisted library asset info
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: jobId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Combine job status
+        "404":
+          description: Combine job not found
+    delete:
+      summary: Cancel a queued or running server-side combine job
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: jobId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Cancelled combine job status
+        "404":
+          description: Combine job not found
+  /combine/{jobId}/events:
+    get:
+      summary: Subscribe to Server-Sent Events (progress and done) for a combine job
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: jobId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: SSE event stream (progress, done)
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        "404":
+          description: Combine job not found
+  /combine/{jobId}/result:
+    get:
+      summary: Download the completed HDR OpenEXR combine or stitch output file
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: jobId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Completed OpenEXR result bytes
+        "206":
+          description: Partial OpenEXR result bytes
+        "404":
+          description: Combine job or output file not found
+  /combine/{jobId}/depth:
+    get:
+      summary: Download the optional focus-stack depth map OpenEXR file for a completed combine job
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: jobId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Completed focus-stack depth map OpenEXR bytes
+        "206":
+          description: Partial depth map bytes
+        "404":
+          description: Combine job or depth map file not found

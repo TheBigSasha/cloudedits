@@ -149,6 +149,40 @@ exit 2
 	return []string{script}
 }
 
+func writeSLOMockCombineRunner(t *testing.T) []string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	script := filepath.Join(t.TempDir(), "mock-combine-slo.sh")
+	sh := `#!/bin/sh
+if [ "$1" = "--probe" ]; then
+  echo '{"available":true,"ops":["mean","median","hdr-merge","focus-stack","panorama"],"maxFrames":32}'
+  exit 0
+fi
+if [ "$1" = "--combine" ]; then
+  python3 - "$2" <<'PY'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    m = json.load(f)
+exr = b"\x76\x2f\x31\x01\x02\x00\x00\x00"
+with open(m["outputPath"], "wb") as out:
+    out.write(exr)
+if m.get("depthOutputPath"):
+    with open(m["depthOutputPath"], "wb") as out:
+        out.write(exr)
+print(json.dumps({"stage": "done", "done": len(m["inputs"]), "total": len(m["inputs"]), "stats": {"width": 16, "height": 16, "frameCount": len(m["inputs"]), "peakLinear": 2.5, "hasHdrAboveOne": True}}), flush=True)
+PY
+  exit 0
+fi
+exit 2
+`
+	if err := os.WriteFile(script, []byte(sh), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return []string{script}
+}
+
 type sloHarness struct {
 	srv              *Server
 	pinSrv           *Server
@@ -163,6 +197,8 @@ type sloHarness struct {
 	exportEnabled    bool
 	inferenceJobID   string
 	inferenceEnabled bool
+	combineJobID     string
+	combineEnabled   bool
 	cubeSHA256       string
 	cubePayload      []byte
 	thumbPayload     []byte
@@ -218,6 +254,7 @@ func newSLOHarness(t *testing.T, assetCount int) *sloHarness {
 
 	exportCmd := writeSLOMockExportRunner(t)
 	inferenceCmd := writeSLOMockInferenceRunner(t)
+	combineCmd := writeSLOMockCombineRunner(t)
 	srv, err := New(Options{
 		LibraryID:   "slo-lib",
 		LibraryName: "SLO Library",
@@ -228,6 +265,7 @@ func newSLOHarness(t *testing.T, assetCount int) *sloHarness {
 			ExportDir:        exportDir,
 			ExportCommand:    exportCmd,
 			InferenceCommand: inferenceCmd,
+			CombineCommand:   combineCmd,
 		},
 	})
 	if err != nil {
@@ -256,6 +294,7 @@ func newSLOHarness(t *testing.T, assetCount int) *sloHarness {
 		assetIDs:         ids,
 		exportEnabled:    len(exportCmd) > 0,
 		inferenceEnabled: len(inferenceCmd) > 0,
+		combineEnabled:   len(combineCmd) > 0,
 		cubeSHA256:       hex.EncodeToString(cubeSum[:]),
 		cubePayload:      cubePayload,
 		thumbPayload:     sampleJPEG(t, 16, 16, color.RGBA{R: 120, G: 90, B: 60, A: 255}),
@@ -268,7 +307,7 @@ func newSLOHarness(t *testing.T, assetCount int) *sloHarness {
 	// temporary folders alive until the mock runners finish writing.
 	t.Cleanup(func() {
 		deadline := time.Now().Add(10 * time.Second)
-		for srv.ActiveInferenceCount() != 0 || srv.ActiveExportCount() != 0 {
+		for srv.ActiveInferenceCount() != 0 || srv.ActiveExportCount() != 0 || srv.ActiveCombineCount() != 0 {
 			if time.Now().After(deadline) {
 				t.Error("mock runners still active after SLO audit")
 				return
@@ -416,6 +455,37 @@ func (h *sloHarness) seedFixtures(t *testing.T) {
 		}
 		if job.Status != "completed" {
 			t.Fatalf("seed inference job did not complete (status=%q)", job.Status)
+		}
+	}
+
+	// Seed a completed combine job (focus-stack with depth map) if mock runner is available.
+	if h.combineEnabled && len(h.assetIDs) >= 2 {
+		cmbReq, _ := json.Marshal(map[string]any{
+			"op":       "focus-stack",
+			"assetIds": h.assetIDs[:2],
+			"options":  map[string]any{"includeDepthMap": true, "persistToLibrary": false},
+		})
+		cmbRec := h.do(h.srv, http.MethodPost, "/combine", cmbReq, map[string]string{"Content-Type": "application/json"})
+		if cmbRec.Code != http.StatusAccepted {
+			t.Fatalf("seed combine: %d %s", cmbRec.Code, cmbRec.Body.String())
+		}
+		var job struct {
+			JobID  string `json:"jobId"`
+			Status string `json:"status"`
+		}
+		_ = json.Unmarshal(cmbRec.Body.Bytes(), &job)
+		h.combineJobID = job.JobID
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			poll := h.do(h.srv, http.MethodGet, "/combine/"+h.combineJobID, nil, nil)
+			_ = json.Unmarshal(poll.Body.Bytes(), &job)
+			if job.Status == "completed" {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if job.Status != "completed" {
+			t.Fatalf("seed combine job did not complete (status=%q)", job.Status)
 		}
 	}
 }
@@ -672,6 +742,30 @@ func (h *sloHarness) probeRoute(t *testing.T, key string, iter int) (time.Durati
 		method, target = http.MethodGet, "/inference/jobs/"+h.inferenceJobID+"/events"
 	case "GET /inference/jobs/{jobId}/items/{index}/result":
 		method, target = http.MethodGet, "/inference/jobs/"+h.inferenceJobID+"/items/0/result"
+	case "POST /combine":
+		method, target = http.MethodPost, "/combine"
+		body, _ = json.Marshal(map[string]any{"op": "mean", "assetIds": h.assetIDs[:2], "options": map[string]any{"persistToLibrary": false}})
+		headers = map[string]string{"Content-Type": "application/json"}
+	case "GET /combine/{jobId}":
+		method, target = http.MethodGet, "/combine/"+h.combineJobID
+	case "DELETE /combine/{jobId}":
+		jobID := h.combineJobID
+		if h.combineEnabled {
+			reqBody, _ := json.Marshal(map[string]any{"op": "mean", "assetIds": h.assetIDs[:2]})
+			rec := h.do(h.srv, http.MethodPost, "/combine", reqBody, map[string]string{"Content-Type": "application/json"})
+			var job struct {
+				JobID string `json:"jobId"`
+			}
+			_ = json.Unmarshal(rec.Body.Bytes(), &job)
+			jobID = job.JobID
+		}
+		method, target = http.MethodDelete, "/combine/"+jobID
+	case "GET /combine/{jobId}/events":
+		method, target = http.MethodGet, "/combine/"+h.combineJobID+"/events"
+	case "GET /combine/{jobId}/result":
+		method, target = http.MethodGet, "/combine/"+h.combineJobID+"/result"
+	case "GET /combine/{jobId}/depth":
+		method, target = http.MethodGet, "/combine/"+h.combineJobID+"/depth"
 	case "POST /__dev/fault":
 		method, target = http.MethodPost, "/__dev/fault"
 		body = []byte(`{}`)
