@@ -112,6 +112,7 @@ Selections are stored in an optional, backwards-compatible `models` block in `co
 }
 ```
 
+- A request's explicit model takes precedence. Otherwise the server uses the configured selection if the runner advertises it, then the runner's supported default. Without a valid default, depth prefers `depth-anything-v2-small` when available. Other tasks fall back to the first advertised model. A saved selection alone never enables an unavailable task.
 - `GET /capabilities` surfaces `selectedModel`, `backend`, and `installedModels` inside `caps.inference.tasks.{depth,denoise}` without exposing any local filesystem paths.
 - Upstream download URLs and SHA-256 checksums are intentionally unpinned in this build. Attempting to install without a pinned source returns `download-not-configured` rather than skipping verification. Operators can install verified weights from a local pinned manifest via `cloudedits models install --manifest manifest.json <id...>`.
 

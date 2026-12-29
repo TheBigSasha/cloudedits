@@ -199,9 +199,11 @@ func TestInferenceCapabilitiesProbeMatrix(t *testing.T) {
 }
 
 func TestInferenceDepthAndDenoiseEndToEndLifecycle(t *testing.T) {
-	fullProbe := `{"available":true,"gpu":{"available":true,"adapter":"TestGPU","backend":"metal"},"tasks":{"depth":{"available":true,"models":["depth-v2-small","depth-v2-large"],"defaultModel":"depth-v2-small","outputFormats":["png","jpg"],"defaultFormat":"png"},"denoise":{"available":true,"models":["scunet-color"],"defaultModel":"scunet-color","outputFormats":["exr","dng"],"defaultFormat":"exr"}}}`
+	fullProbe := `{"available":true,"gpu":{"available":true,"adapter":"TestGPU","backend":"metal"},"tasks":{"depth":{"available":true,"models":["depth-v2-small","depth-v2-large"],"defaultModel":"depth-v2-small","outputFormats":["png","jpg"],"defaultFormat":"png"},"denoise":{"available":true,"models":["scunet-color","drunet-gat-base"],"defaultModel":"scunet-color","outputFormats":["exr","dng"],"defaultFormat":"exr"}}}`
 	cmd := writeMockInferenceRunner(t, fullProbe, "0", false)
-	srv, idx, photosDir := newTestServerWithStorage(t, api.StorageOptions{InferenceCommand: cmd})
+	srv, idx, photosDir := newTestServerWithStorage(t, api.StorageOptions{InferenceCommand: cmd, Models: &config.ModelsConfig{Tasks: map[string]config.TaskModelConfig{
+		"denoise": {Model: "drunet-gat-base", Backend: "local"},
+	}}})
 
 	orig1 := testJPEGWithDims(t, 80, 60, color.RGBA{11, 22, 33, 255})
 	orig2 := testJPEGWithDims(t, 120, 90, color.RGBA{44, 55, 66, 255})
@@ -308,6 +310,9 @@ func TestInferenceDepthAndDenoiseEndToEndLifecycle(t *testing.T) {
 		t.Fatalf("unexpected denoise enqueue: %+v", queuedDenoise)
 	}
 	var denoiseFinal struct {
+		Options struct {
+			Model string `json:"model"`
+		} `json:"options"`
 		Status    string `json:"status"`
 		Completed int    `json:"completed"`
 		Failed    int    `json:"failed"`
@@ -323,6 +328,10 @@ func TestInferenceDepthAndDenoiseEndToEndLifecycle(t *testing.T) {
 	}
 	if denoiseFinal.Status != "completed" || denoiseFinal.Completed != 2 || denoiseFinal.Failed != 0 {
 		t.Fatalf("unexpected denoise final state: %+v", denoiseFinal)
+	}
+
+	if denoiseFinal.Options.Model != "drunet-gat-base" {
+		t.Fatalf("job ignored setup model: %q", denoiseFinal.Options.Model)
 	}
 
 	// Verify denoised.exr committed for both assets & fetchable via result endpoint.
