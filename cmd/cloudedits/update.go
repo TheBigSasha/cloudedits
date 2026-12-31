@@ -123,7 +123,8 @@ func cmdUpdate(args []string) int {
 			"releaseUrl":      chk.ReleaseURL,
 			"assetName":       chk.AssetName,
 		}
-		msg := fmt.Sprintf("cloudedits %s is up to date (latest: %s)", chk.CurrentVersion, chk.LatestVersion)
+		detail, _ := releaseStatus(chk.CurrentVersion, chk.LatestVersion)
+		msg := fmt.Sprintf("cloudedits %s. %s", chk.CurrentVersion, detail)
 		if chk.UpdateAvailable {
 			msg = fmt.Sprintf("update available: %s -> %s (%s)", chk.CurrentVersion, chk.LatestVersion, chk.ReleaseURL)
 		}
@@ -427,6 +428,23 @@ func (g *guiState) UpdateStatus(_ context.Context) setupui.UpdateState {
 	}
 }
 
+// releaseStatus describes a normal update check even when a manual query bypasses the automatic update policy.
+func releaseStatus(current, latest string) (string, bool) {
+	installed, errInstalled := updater.ParseSemver(current)
+	published, errPublished := updater.ParseSemver(latest)
+	if errInstalled != nil || errPublished != nil {
+		return "Could not compare the installed version with the latest release.", false
+	}
+	switch updater.CompareSemver(published, installed) {
+	case 1:
+		return fmt.Sprintf("Version %s is available.", latest), true
+	case -1:
+		return fmt.Sprintf("Installed version is newer than the latest release (%s).", latest), false
+	default:
+		return "Up to date.", false
+	}
+}
+
 // CheckUpdate checks GitHub Releases for a newer version from the setup UI.
 func (g *guiState) CheckUpdate(ctx context.Context) (setupui.UpdateState, error) {
 	cfg := g.GetConfig()
@@ -444,7 +462,7 @@ func (g *guiState) CheckUpdate(ctx context.Context) (setupui.UpdateState, error)
 		g.setLastUpdate(st)
 		return st, err
 	}
-	avail := updater.IsNewer(chk.LatestVersion, version)
+	detail, avail := releaseStatus(version, chk.LatestVersion)
 	st := setupui.UpdateState{
 		CurrentVersion:   version,
 		AvailableVersion: chk.LatestVersion,
@@ -456,10 +474,8 @@ func (g *guiState) CheckUpdate(ctx context.Context) (setupui.UpdateState, error)
 	}
 	if avail {
 		st.State = "available"
-		st.Detail = fmt.Sprintf("Version %s is available.", chk.LatestVersion)
-	} else if chk.LatestVersion != "" {
-		st.Detail = fmt.Sprintf("Up to date (%s).", chk.LatestVersion)
 	}
+	st.Detail = detail
 	g.setLastUpdate(st)
 	return st, nil
 }
@@ -493,13 +509,14 @@ func (g *guiState) ApplyUpdate(ctx context.Context) (setupui.UpdateState, error)
 		return st, nil
 	}
 	if !chk.UpdateAvailable {
+		detail, _ := releaseStatus(version, chk.LatestVersion)
 		st := setupui.UpdateState{
 			CurrentVersion:   version,
 			AvailableVersion: chk.LatestVersion,
 			UpdateAvailable:  false,
 			AutoUpdate:       cfg.AutoUpdateEnabled(),
 			State:            "idle",
-			Detail:           "Already up to date.",
+			Detail:           detail,
 			ReleaseURL:       chk.ReleaseURL,
 			CheckedAt:        now,
 		}
