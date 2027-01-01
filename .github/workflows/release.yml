@@ -270,6 +270,8 @@ jobs:
       - name: Download all release artifacts
         uses: actions/download-artifact@v4
         with:
+          # Docker also uploads a .dockerbuild record that cannot be extracted as a ZIP.
+          pattern: release-*
           path: dist-all
           merge-multiple: true
 
