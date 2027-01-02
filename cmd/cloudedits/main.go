@@ -1645,6 +1645,7 @@ func (g *guiState) Server(ctx context.Context) setupui.ServerState {
 	out.LastScanError = live.LastScanError
 	out.LoadedFolders = live.LoadedFolders
 	if live.Running {
+		out.Version = live.Version
 		out.Scanning = live.Scanning
 		out.ScanTotal = live.ScanTotal
 		out.ScanProcessed = live.ScanProcessed

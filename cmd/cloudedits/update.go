@@ -403,20 +403,38 @@ func runAutoUpdateLoop(
 // Version returns the running binary version for the setup UI.
 func (g *guiState) Version() string { return version }
 
+// Setup can stay open across a background service update. Never offer to
+// reinstall a release already running for this library, or to downgrade a
+// newer Setup binary. A stopped server's status file is historical.
+func updateVersion(live runstate.Live) string {
+	if live.Running && (live.State == runstate.StateStarting || live.State == runstate.StateServing) && updater.IsNewer(live.Version, version) {
+		return live.Version
+	}
+	return version
+}
+
+func (g *guiState) setupUpdater() *updater.Updater {
+	u := autoUpdateFactory(g.dataDir, g.serviceName)
+	u.CurrentVersion = updateVersion(runstate.Observe(g.dataDir))
+	return u
+}
+
 // UpdateStatus returns the latest known update state for the setup UI.
 func (g *guiState) UpdateStatus(_ context.Context) setupui.UpdateState {
 	cfg := g.GetConfig()
+	live := runstate.Observe(g.dataDir)
+	current := updateVersion(live)
 	g.mu.Lock()
 	cached := g.lastUpdate
 	g.mu.Unlock()
-	if cached != nil {
+	if cached != nil && cached.CurrentVersion == current {
 		out := *cached
 		out.AutoUpdate = cfg.AutoUpdateEnabled()
 		return out
 	}
-	if live := runstate.Observe(g.dataDir); live.Update != nil {
+	if live.Running && live.Update != nil && live.Version == current && (live.Update.CurrentVersion == "" || live.Update.CurrentVersion == current) {
 		out := setupui.UpdateState{
-			CurrentVersion:   live.Update.CurrentVersion,
+			CurrentVersion:   current,
 			AvailableVersion: live.Update.AvailableVersion,
 			UpdateAvailable:  live.Update.UpdateAvailable,
 			AutoUpdate:       cfg.AutoUpdateEnabled(),
@@ -428,13 +446,10 @@ func (g *guiState) UpdateStatus(_ context.Context) setupui.UpdateState {
 		if !live.Update.CheckedAt.IsZero() {
 			out.CheckedAt = live.Update.CheckedAt.UTC().Format(time.RFC3339Nano)
 		}
-		if out.CurrentVersion == "" {
-			out.CurrentVersion = version
-		}
 		return out
 	}
 	return setupui.UpdateState{
-		CurrentVersion: version,
+		CurrentVersion: current,
 		AutoUpdate:     cfg.AutoUpdateEnabled(),
 		State:          "idle",
 	}
@@ -460,12 +475,12 @@ func releaseStatus(current, latest string) (string, bool) {
 // CheckUpdate checks GitHub Releases for a newer version from the setup UI.
 func (g *guiState) CheckUpdate(ctx context.Context) (setupui.UpdateState, error) {
 	cfg := g.GetConfig()
-	u := autoUpdateFactory(g.dataDir, g.serviceName)
+	u := g.setupUpdater()
 	chk, err := u.Check(ctx, updater.CheckOptions{Force: true})
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	if err != nil {
 		st := setupui.UpdateState{
-			CurrentVersion: version,
+			CurrentVersion: u.CurrentVersion,
 			AutoUpdate:     cfg.AutoUpdateEnabled(),
 			State:          "error",
 			Detail:         err.Error(),
@@ -474,9 +489,9 @@ func (g *guiState) CheckUpdate(ctx context.Context) (setupui.UpdateState, error)
 		g.setLastUpdate(st)
 		return st, err
 	}
-	detail, avail := releaseStatus(version, chk.LatestVersion)
+	detail, avail := releaseStatus(u.CurrentVersion, chk.LatestVersion)
 	st := setupui.UpdateState{
-		CurrentVersion:   version,
+		CurrentVersion:   u.CurrentVersion,
 		AvailableVersion: chk.LatestVersion,
 		UpdateAvailable:  avail,
 		AutoUpdate:       cfg.AutoUpdateEnabled(),
@@ -495,12 +510,12 @@ func (g *guiState) CheckUpdate(ctx context.Context) (setupui.UpdateState, error)
 // ApplyUpdate downloads, verifies, and applies the latest release from the setup UI.
 func (g *guiState) ApplyUpdate(ctx context.Context) (setupui.UpdateState, error) {
 	cfg := g.GetConfig()
-	u := autoUpdateFactory(g.dataDir, g.serviceName)
+	u := g.setupUpdater()
 	chk, err := u.Check(ctx, updater.CheckOptions{})
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	if err != nil {
 		st := setupui.UpdateState{
-			CurrentVersion: version,
+			CurrentVersion: u.CurrentVersion,
 			AutoUpdate:     cfg.AutoUpdateEnabled(),
 			State:          "error",
 			Detail:         err.Error(),
@@ -511,7 +526,7 @@ func (g *guiState) ApplyUpdate(ctx context.Context) (setupui.UpdateState, error)
 	}
 	if chk.Skipped {
 		st := setupui.UpdateState{
-			CurrentVersion: version,
+			CurrentVersion: u.CurrentVersion,
 			AutoUpdate:     cfg.AutoUpdateEnabled(),
 			State:          "skipped",
 			Detail:         chk.SkipReason,
@@ -521,9 +536,9 @@ func (g *guiState) ApplyUpdate(ctx context.Context) (setupui.UpdateState, error)
 		return st, nil
 	}
 	if !chk.UpdateAvailable {
-		detail, _ := releaseStatus(version, chk.LatestVersion)
+		detail, _ := releaseStatus(u.CurrentVersion, chk.LatestVersion)
 		st := setupui.UpdateState{
-			CurrentVersion:   version,
+			CurrentVersion:   u.CurrentVersion,
 			AvailableVersion: chk.LatestVersion,
 			UpdateAvailable:  false,
 			AutoUpdate:       cfg.AutoUpdateEnabled(),
@@ -538,7 +553,7 @@ func (g *guiState) ApplyUpdate(ctx context.Context) (setupui.UpdateState, error)
 	res, err := u.Apply(ctx, updater.ApplyOptions{Check: chk})
 	if err != nil {
 		st := setupui.UpdateState{
-			CurrentVersion:   version,
+			CurrentVersion:   u.CurrentVersion,
 			AvailableVersion: chk.LatestVersion,
 			UpdateAvailable:  true,
 			AutoUpdate:       cfg.AutoUpdateEnabled(),
@@ -551,7 +566,7 @@ func (g *guiState) ApplyUpdate(ctx context.Context) (setupui.UpdateState, error)
 		return st, err
 	}
 	st := setupui.UpdateState{
-		CurrentVersion:   version,
+		CurrentVersion:   u.CurrentVersion,
 		AvailableVersion: res.NewVersion,
 		UpdateAvailable:  false,
 		AutoUpdate:       cfg.AutoUpdateEnabled(),

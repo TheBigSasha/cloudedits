@@ -15,6 +15,7 @@ import (
 	"github.com/thebigsasha/cloudedits/internal/index"
 	"github.com/thebigsasha/cloudedits/internal/runstate"
 	"github.com/thebigsasha/cloudedits/internal/service"
+	"github.com/thebigsasha/cloudedits/internal/setupui"
 	"github.com/thebigsasha/cloudedits/internal/sidecar"
 	"github.com/thebigsasha/cloudedits/internal/updater"
 )
@@ -182,5 +183,60 @@ func TestUpdaterRestartsMatchingJobWithoutReinstall(t *testing.T) {
 	}
 	if m.restarted != m.DefaultName() {
 		t.Fatalf("restarted %q", m.restarted)
+	}
+}
+
+func TestSetupTracksBackgroundUpdateAcrossChecks(t *testing.T) {
+	useServices(t, &fakeServices{})
+	oldVersion, oldFactory := version, autoUpdateFactory
+	t.Cleanup(func() { version, autoUpdateFactory = oldVersion, oldFactory })
+	version = "v0.1.15"
+	g := &guiState{dataDir: t.TempDir()}
+	releases := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/"+updater.DefaultRepo+"/releases/latest" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(`{"tag_name":"v0.1.16"}`))
+	}))
+	defer releases.Close()
+	autoUpdateFactory = func(dir, _ string) *updater.Updater {
+		return &updater.Updater{
+			DataDir: dir, CurrentVersion: version, APIBaseURL: releases.URL,
+			CheckDockerEnv: func() bool { return false }, Getenv: func(string) string { return "" },
+		}
+	}
+	ctx := context.Background()
+	if st, err := g.CheckUpdate(ctx); err != nil || !st.UpdateAvailable {
+		t.Fatalf("before update: %+v %v", st, err)
+	}
+	lock, err := runstate.Acquire(g.dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Release()
+	for _, state := range []runstate.State{runstate.StateStarting, runstate.StateServing} {
+		live := runstate.Status{PID: os.Getpid(), Version: "v0.1.16", State: state}
+		if err := runstate.WriteStatus(g.dataDir, live); err != nil {
+			t.Fatal(err)
+		}
+		if st := g.UpdateStatus(ctx); st.CurrentVersion != "v0.1.16" || st.UpdateAvailable {
+			t.Fatalf("stale notification: %+v", st)
+		}
+		if g.Version() != version || g.Server(ctx).Version != live.Version {
+			t.Fatal("Setup and server versions must stay distinct")
+		}
+		for _, action := range []func(context.Context) (setupui.UpdateState, error){g.CheckUpdate, g.ApplyUpdate} {
+			st, err := action(ctx)
+			if err != nil || st.CurrentVersion != "v0.1.16" || st.UpdateAvailable || st.Detail != "Up to date." {
+				t.Fatalf("after update: %+v %v", st, err)
+			}
+		}
+	}
+	if err := lock.Release(); err != nil {
+		t.Fatal(err)
+	}
+	if st := g.UpdateStatus(ctx); st.CurrentVersion != version {
+		t.Fatalf("used stopped server: %+v", st)
 	}
 }

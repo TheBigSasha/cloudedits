@@ -96,7 +96,7 @@ cloudedits update --json
 cloudedits docker-init --folder /volume1/photos --out ./cloudedits-docker --json
 ```
 
-The setup dashboard compares the installed version with the latest published release. If the installed version is newer, the dashboard reports both versions and offers no downgrade. A tag alone does not make a release available.
+When the background server updates while Setup stays open, the dashboard shows both versions. It compares the newer running release with the latest published release and ignores stopped servers. If the installed version is newer, the dashboard reports both versions and offers no downgrade. A tag alone does not make a release available.
 
 ## Mode 3: Docker / NAS
 

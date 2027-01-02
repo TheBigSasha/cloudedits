@@ -27,6 +27,7 @@ var staticFS embed.FS
 
 // ServerState is what the wizard shows about the library server.
 type ServerState struct {
+	Version string `json:"version,omitempty"`
 	// Enrolled is true once the node has a tailnet identity.
 	Enrolled bool `json:"enrolled"`
 	// ServiceInstalled is true when the per-user service is registered.
