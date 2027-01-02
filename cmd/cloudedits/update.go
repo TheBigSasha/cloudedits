@@ -57,8 +57,15 @@ func newUpdater(dataDir, serviceName string) *updater.Updater {
 		CurrentVersion: version,
 		DataDir:        dataDir,
 	}
+	manager, err := newServiceManager()
+	if err != nil {
+		return u
+	}
+	if serviceName == "" {
+		serviceName = manager.DefaultName()
+	}
 	checkCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	st, err := serviceStatus(checkCtx, serviceName)
+	st, err := manager.Status(checkCtx, serviceName)
 	cancel()
 	if err == nil && st.Installed {
 		exe, _ := os.Executable()
@@ -67,6 +74,11 @@ func newUpdater(dataDir, serviceName string) *updater.Updater {
 		}
 		if serviceUnitMatchesTarget(st.UnitPath, dataDir, exe) {
 			u.ServiceRestart = func(ctx context.Context) error {
+				if restarter, ok := manager.(interface {
+					Restart(context.Context, string) error
+				}); ok {
+					return restarter.Restart(ctx, serviceName)
+				}
 				_, _, err := installService(ctx, serviceName, dataDir)
 				return err
 			}

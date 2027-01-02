@@ -14,6 +14,7 @@ import (
 	"github.com/thebigsasha/cloudedits/internal/config"
 	"github.com/thebigsasha/cloudedits/internal/index"
 	"github.com/thebigsasha/cloudedits/internal/runstate"
+	"github.com/thebigsasha/cloudedits/internal/service"
 	"github.com/thebigsasha/cloudedits/internal/sidecar"
 	"github.com/thebigsasha/cloudedits/internal/updater"
 )
@@ -134,5 +135,52 @@ func TestServiceUnitMatchesTargetPreventsCrossDataDirHijack(t *testing.T) {
 	}
 	if serviceUnitMatchesTarget(plist, primaryData, otherExe) {
 		t.Fatal("different executable must NOT match installed service unit")
+	}
+}
+
+type updateService struct {
+	service.Manager
+	unit      string
+	restarted string
+}
+
+func (s *updateService) DefaultName() string { return "update-test" }
+func (s *updateService) Status(_ context.Context, name string) (service.Status, error) {
+	return service.Status{Name: name, UnitPath: s.unit, Installed: true, Loaded: true}, nil
+}
+func (s *updateService) Restart(_ context.Context, name string) error {
+	s.restarted = name
+	return nil
+}
+
+func TestUpdaterRestartsMatchingJobWithoutReinstall(t *testing.T) {
+	dir := t.TempDir()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	exe, err = filepath.EvalSymlinks(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &updateService{unit: filepath.Join(dir, "unit")}
+	if err := os.WriteFile(m.unit, []byte(exe+" serve --data-dir "+dir), 0600); err != nil {
+		t.Fatal(err)
+	}
+	old := newServiceManager
+	newServiceManager = func() (service.Manager, error) { return m, nil }
+	t.Cleanup(func() { newServiceManager = old })
+	if newUpdater(filepath.Join(dir, "other"), "").ServiceRestart != nil {
+		t.Fatal("would restart unrelated service")
+	}
+	u := newUpdater(dir, "")
+	if u.ServiceRestart == nil {
+		t.Fatal("missing restart callback")
+	}
+	if err := u.ServiceRestart(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if m.restarted != m.DefaultName() {
+		t.Fatalf("restarted %q", m.restarted)
 	}
 }

@@ -15,6 +15,12 @@ Opens a loopback setup wizard in your default browser:
 2. Choose your Tailscale hostname (default `library` -> MagicDNS `https://library.<tailnet>.ts.net` and Tailscale IP `100.x.y.z`). The wizard links to `https://login.tailscale.com/admin/settings/keys` for a pre-approved one-time auth key and to `https://login.tailscale.com/admin/dns` for MagicDNS + HTTPS, then enrols the node directly and installs the per-user background service.
 3. Once the node is enrolled and serving, the wizard shows the library's tailnet URL, its QR code, MagicDNS/HTTPS self-check status, and **Open in hdr.toys**; until then it shows none of them, because no other device can reach the library yet.
 
+### macOS updates and removable drives
+
+After an update, run `cloudedits service status --json` to check the background server version and state. A running process can still be waiting for access to a removable drive. If macOS asks whether CloudEdits may access a drive you selected for your library, review the prompt before continuing. Reopen Setup to refresh the version shown by an older window.
+
+If an older updater installed the new app but left its LaunchAgent unloaded, run `cloudedits service install` from the updated installation with the same data directory and service name. Current macOS updates restart the loaded job in place so the updater can finish without unregistering its own service.
+
 ## Mode 2: Headless CLI (Automation & Agents)
 
 Every CLI subcommand supports `--json` and deterministic exit codes:

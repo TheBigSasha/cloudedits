@@ -433,3 +433,39 @@ func count(list []string, s string) int {
 	}
 	return n
 }
+
+func TestLaunchdUpdateRestartPreservesRegistration(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		loaded bool
+		fail   bool
+	}{{"running", true, false}, {"unloaded", false, false}, {"kickstart fails", true, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeRunner{}
+			l := &launchd{dir: t.TempDir(), uid: 501, run: f.run}
+			path := l.plistPath(testSpec.Name)
+			original := LaunchdPlist(testSpec)
+			if err := os.WriteFile(path, original, 0600); err != nil {
+				t.Fatal(err)
+			}
+			want := "launchctl kickstart -k " + l.target(testSpec.Name)
+			if !tc.loaded {
+				f.answer("launchctl print", "", 113)
+				want = "launchctl bootstrap gui/501 " + path
+			}
+			if tc.fail {
+				f.answer("launchctl kickstart", "failed", 5)
+			}
+			err := l.Restart(context.Background(), testSpec.Name)
+			if (err != nil) != tc.fail {
+				t.Fatalf("restart: %v", err)
+			}
+			if len(f.calls) != 2 || f.calls[0] != "launchctl print "+l.target(testSpec.Name) || f.calls[1] != want {
+				t.Fatalf("unexpected restart sequence %q", f.calls)
+			}
+			if data, err := os.ReadFile(path); err != nil || string(data) != string(original) {
+				t.Fatal("changed the installed unit")
+			}
+		})
+	}
+}

@@ -71,6 +71,28 @@ func LaunchdPlist(spec Spec) []byte {
 	return []byte(b.String())
 }
 
+// Restart reuses the installed definition after an in-place binary update.
+// Never bootout a running updater: removing its own job terminates it before
+// it can bootstrap the replacement, leaving the library offline.
+func (l *launchd) Restart(ctx context.Context, name string) error {
+	st, err := l.Status(ctx, name)
+	if err != nil {
+		return err
+	}
+	if !st.Installed {
+		return fmt.Errorf("LaunchAgent %q is no longer installed", name)
+	}
+	args := []string{"kickstart", "-k", l.target(name)}
+	if !st.Loaded {
+		args = []string{"bootstrap", l.domain(), st.UnitPath}
+	}
+	out, code, err := l.run(ctx, "launchctl", args...)
+	if err != nil || code != 0 {
+		return commandError("launchctl "+args[0], out, code, err)
+	}
+	return nil
+}
+
 func (l *launchd) Install(ctx context.Context, spec Spec) (Status, error) {
 	if err := ensureSpec(spec); err != nil {
 		return Status{}, err
